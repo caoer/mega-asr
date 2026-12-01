@@ -113,20 +113,23 @@ type Drain struct {
 	// files); the sweep calls it for every tombstone. Nil keeps them.
 	Forget func(id string)
 
-	Max    int               // claim at most this many records a tick; 0 is no limit
-	State  string            // the state file `status` reads; "" keeps none
-	Notify func(line string) // one line per failed record; may be nil
-	Logf   func(format string, args ...any)
-	Now    func() time.Time
+	Max         int               // claim at most this many records a tick; 0 is no limit
+	Concurrency int               // records processed in parallel (default 2; CAS claims and the ingest's lock keep it safe)
+	StageAlert  time.Duration     // alert once when a stage makes no progress for this long (default 20m; 0 disables)
+	State       string            // the state file `status` reads; "" keeps none
+	Notify      func(line string) // one line per failed record; may be nil
+	Logf        func(format string, args ...any)
+	Now         func() time.Time
 }
 
 // New is a drain with the default timings: a 30 min lease renewed every
 // 5 min, uploads abandoned after 24 h, swept hourly, an annex failure tried
-// again after 10 min, 1 h and 6 h.
+// again after 10 min, 1 h and 6 h, 2 concurrent record workers, and a 20 min
+// stage stall alert.
 func New(reg Registry, st Stages, by string) *Drain {
 	return &Drain{Reg: reg, Stages: st, By: by, IngestSources: []string{"mac", "room", "phone", "file"},
 		Lease: 30 * time.Minute, Beat: 5 * time.Minute, Abandon: 24 * time.Hour, Sweep: time.Hour,
-		Mirror: 15 * time.Second, PeopleRetry: time.Hour,
+		Mirror: 15 * time.Second, PeopleRetry: time.Hour, Concurrency: 2, StageAlert: 20 * time.Minute,
 		AnnexBackoff: []time.Duration{10 * time.Minute, time.Hour, 6 * time.Hour}, Now: time.Now}
 }
 
@@ -192,6 +195,9 @@ type State struct {
 func (d *Drain) Tick(ctx context.Context) (Run, error) {
 	st := d.load()
 	run := Run{By: d.By, Started: d.Now()}
+	// Serial start: sweep updates st.LastSweep and people updates st.People;
+	// both are fast metadata passes over rec.* that must complete before
+	// parallel record workers start (and people may enqueue action: names/reingest).
 	if d.Now().Sub(st.LastSweep) >= d.Sweep {
 		if err := d.sweep(ctx); err != nil {
 			d.logf("sweep: %v", err)
@@ -203,47 +209,122 @@ func (d *Drain) Tick(ctx context.Context) (Run, error) {
 	if d.Stages.Resolve != nil || d.Stages.Names != nil {
 		st.People, failed = d.people(ctx, st.People)
 	}
-	// Newest first, the queue listed again after each record: a meeting
-	// uploaded while a long backfill runs is next, not last. A queue key made
-	// again since it was tried (a page action) is new work.
-	tried := map[string]int64{} // id → the q.<id> updated_at it was tried at
-	claimed := 0
-	var err error
-	for ctx.Err() == nil && (d.Max == 0 || claimed < d.Max) {
-		var qs []pages.Object
-		if qs, err = d.Reg.List(ctx, "q."); err != nil {
-			run.Error = err.Error()
-			failed = true
-			break
-		}
-		if run.Queued == 0 {
-			run.Queued = len(qs)
-		}
-		id := ""
-		for i := len(qs) - 1; i >= 0; i-- {
-			k := strings.TrimPrefix(qs[i].Key, "q.")
-			if at, ok := tried[k]; !ok || at != qs[i].UpdatedAt {
-				id, tried[k] = k, qs[i].UpdatedAt
-				break
-			}
-		}
-		if id == "" {
-			break
-		}
-		r := d.one(ctx, id)
-		if r.Job != "" {
-			claimed++
-		}
-		if r.Outcome != "skipped" {
-			d.logf("%s: %s %s%s", r.ID, r.Job, r.Outcome, suffix(r.Error))
-		}
-		run.Results = append(run.Results, r)
+	// Newest first, the queue listed again for each pick: a meeting uploaded
+	// while a long job runs is next, not last. A queue key made again since it
+	// was tried (a page action) is new work. Up to Concurrency workers claim
+	// and process records in parallel; CAS claims prevent double-processing
+	// and the ingest serializes wiki commits via its per-wiki lock.
+	workers := d.Concurrency
+	if workers < 1 {
+		workers = 1
 	}
+	if d.Max > 0 && workers > d.Max {
+		workers = d.Max
+	}
+	var mu sync.Mutex
+	cond := sync.NewCond(&mu)
+	tried := map[string]int64{} // id → the q.<id> updated_at it was tried at
+	inFlight := map[string]bool{}
+	claimed := 0
+	active := 0
+	var listErr error
+
+	tickDone := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			mu.Lock()
+			cond.Broadcast()
+			mu.Unlock()
+		case <-tickDone:
+		}
+	}()
+	defer close(tickDone)
+
+	pick := func() (string, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		for {
+			if ctx.Err() != nil || listErr != nil {
+				return "", false
+			}
+			if d.Max > 0 && claimed >= d.Max {
+				return "", false
+			}
+			if d.Max > 0 && claimed+active >= d.Max {
+				cond.Wait()
+				continue
+			}
+			qs, err := d.Reg.List(ctx, "q.")
+			if err != nil {
+				if listErr == nil {
+					listErr = err
+					run.Error = err.Error()
+					failed = true
+				}
+				cond.Broadcast()
+				return "", false
+			}
+			if run.Queued == 0 {
+				run.Queued = len(qs)
+			}
+			id := ""
+			for i := len(qs) - 1; i >= 0; i-- {
+				k := strings.TrimPrefix(qs[i].Key, "q.")
+				if inFlight[k] {
+					continue
+				}
+				if at, ok := tried[k]; !ok || at != qs[i].UpdatedAt {
+					id, tried[k] = k, qs[i].UpdatedAt
+					break
+				}
+			}
+			if id != "" {
+				inFlight[id] = true
+				active++
+				return id, true
+			}
+			if active == 0 {
+				return "", false
+			}
+			// Wait for an active worker to finish in case a mid-tick action or
+			// newly uploaded record arrives before the tick ends.
+			cond.Wait()
+		}
+	}
+
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				id, ok := pick()
+				if !ok {
+					return
+				}
+				r := d.one(ctx, id)
+				if r.Outcome != "skipped" {
+					d.logf("%s: %s %s%s", r.ID, r.Job, r.Outcome, suffix(r.Error))
+				}
+				mu.Lock()
+				delete(inFlight, id)
+				active--
+				if r.Job != "" {
+					claimed++
+				}
+				run.Results = append(run.Results, r)
+				cond.Broadcast()
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
 	run.Ended = d.Now()
 	run.Due = d.due(st, run.Results, failed)
 	st.Last = &run
 	d.save(st)
-	return run, err
+	return run, listErr
 }
 
 // due is the earliest timed work after a tick: the next sweep, the next try
@@ -438,7 +519,7 @@ func (d *Drain) one(ctx context.Context, id string) Result {
 	}
 	d.logf("%s: claimed for %s (attempt %d)", key, job, v.Attempts+1)
 
-	c := &claim{d: d, key: key, at: at}
+	c := &claim{d: d, key: key, at: at, recTitle: title(v), stage: fmt.Sprint(raw["stage"]), stageSince: now, stagePoke: make(chan struct{}, 1)}
 	wctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	stop := c.heartbeat(wctx, cancel)
@@ -599,11 +680,17 @@ func (d *Drain) work(ctx context.Context, c *claim, job string, v view) (finish,
 	if err != nil {
 		return finish{}, "pull", err
 	}
-	if err := c.write(ctx, stageTo("asr")); err != nil {
-		return finish{}, "pull", err
-	}
-	if err := st.Process(ctx, v.ID, dir); err != nil {
-		return finish{}, "asr", err
+	// Feishu-sourced records already carry Feishu's own canonical transcript;
+	// skip the local CPU FunASR pass so they go straight to names/summary/ingest.
+	if v.Source == "feishu" && hasFeishuTranscript(dir) {
+		d.logf("%s: feishu transcript ready; skipping local FunASR", c.key)
+	} else {
+		if err := c.write(ctx, stageTo("asr")); err != nil {
+			return finish{}, "pull", err
+		}
+		if err := st.Process(ctx, v.ID, dir); err != nil {
+			return finish{}, "asr", err
+		}
 	}
 	if err := d.names(ctx, c, v, dir, true); err != nil {
 		return finish{}, "names", err
@@ -794,6 +881,7 @@ func (d *Drain) mirror(ctx context.Context, c *claim) (stop func()) {
 			return
 		}
 		last = string(b)
+		c.touchProgress()
 	}
 	every := d.Mirror
 	if every <= 0 {
@@ -907,13 +995,71 @@ func stageTo(s string) Patch {
 
 var errLost = errors.New("claim lost")
 
+// hasFeishuTranscript reports whether dir holds a non-empty Feishu transcript.
+func hasFeishuTranscript(dir string) bool {
+	var t struct {
+		Segments []struct {
+			Text string `json:"text"`
+		} `json:"segments"`
+	}
+	if err := readJSON(filepath.Join(dir, "feishu-transcript.json"), &t); err != nil {
+		return false
+	}
+	for _, s := range t.Segments {
+		if strings.TrimSpace(s.Text) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // claim is a record this drain holds: every write re-reads it, checks the
 // claim is still this one, and swaps it at the version read.
 type claim struct {
-	d   *Drain
-	key string
-	at  string // claim.at as written: with By, the claim's identity
-	mu  sync.Mutex
+	d        *Drain
+	key      string
+	at       string // claim.at as written: with By, the claim's identity
+	recTitle string
+	mu       sync.Mutex
+
+	stageMu      sync.Mutex
+	stage        string
+	stageSince   time.Time
+	stageAlerted bool
+	stagePoke    chan struct{}
+}
+
+func (c *claim) setStage(stage string) {
+	if stage == "" {
+		return
+	}
+	c.stageMu.Lock()
+	changed := stage != c.stage
+	if changed {
+		c.stage = stage
+		c.stageSince = c.d.Now()
+		c.stageAlerted = false
+	}
+	c.stageMu.Unlock()
+	if changed && c.stagePoke != nil {
+		select {
+		case c.stagePoke <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (c *claim) touchProgress() {
+	c.stageMu.Lock()
+	c.stageSince = c.d.Now()
+	c.stageAlerted = false
+	c.stageMu.Unlock()
+	if c.stagePoke != nil {
+		select {
+		case c.stagePoke <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (c *claim) write(ctx context.Context, p Patch) error {
@@ -934,17 +1080,22 @@ func (c *claim) write(ctx context.Context, p Patch) error {
 		if err := p(raw); err != nil {
 			return err
 		}
+		newStage, _ := raw["stage"].(string)
 		raw["updated"] = c.d.Now().UTC().Format(time.RFC3339Nano)
 		_, err = c.d.Reg.CAS(ctx, c.key, recSchema, raw, o.Version)
 		if pages.Code(err) == "version_conflict" && try < 5 {
 			continue // a stage or the page wrote in between
+		}
+		if err == nil && newStage != "" {
+			c.setStage(newStage)
 		}
 		return err
 	}
 }
 
 // heartbeat renews the claim every Beat until stop; a lost claim cancels
-// the work.
+// the work. When StageAlert > 0, it also alerts once if the active stage
+// makes no progress for StageAlert.
 func (c *claim) heartbeat(ctx context.Context, cancel context.CancelCauseFunc) (stop func()) {
 	done := make(chan struct{})
 	var wg sync.WaitGroup
@@ -976,6 +1127,42 @@ func (c *claim) heartbeat(ctx context.Context, cancel context.CancelCauseFunc) (
 			}
 		}
 	}()
+	if c.d.StageAlert > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			timer := time.NewTimer(c.d.StageAlert)
+			defer timer.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-ctx.Done():
+					return
+				case <-c.stagePoke:
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					timer.Reset(c.d.StageAlert)
+				case <-timer.C:
+					c.stageMu.Lock()
+					stage := c.stage
+					already := c.stageAlerted
+					if !already {
+						c.stageAlerted = true
+					}
+					c.stageMu.Unlock()
+					if !already && stage != "" {
+						c.d.notify(fmt.Sprintf("megameet: %s stuck in stage %s for %s without progress (%s)",
+							c.recTitle, stage, minutes(c.d.StageAlert), c.d.By))
+					}
+				}
+			}
+		}()
+	}
 	return func() { close(done); wg.Wait() }
 }
 

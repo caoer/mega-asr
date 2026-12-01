@@ -263,3 +263,36 @@ func mustJSON(v any) string {
 	b, _ := json.Marshal(v)
 	return string(b)
 }
+
+func TestBuildRecordPassesAttendees(t *testing.T) {
+	dir := t.TempDir()
+	writeJSON(t, filepath.Join(dir, "segments.json"), []map[string]any{{"speaker": "Speaker 1", "start_s": 1.0, "text": "hello"}})
+	rec := map[string]any{
+		"id":      "r1",
+		"source":  "file",
+		"title":   "Weekly Sync",
+		"started": "2026-12-01T02:13:13Z",
+		"attendees": []any{
+			"Alice Chen",
+			map[string]any{"name": "Bob Lin", "person": "bob"},
+			map[string]any{"name": "Carol Wu", "person": "carol"},
+		},
+	}
+	r, err := BuildRecord(dir, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Attendees) != 3 {
+		t.Fatalf("attendees = %+v, want 3", r.Attendees)
+	}
+	if r.Attendees[0].Name != "Alice Chen" || r.Attendees[1].Person != "bob" || r.Attendees[2].Person != "carol" {
+		t.Fatalf("attendees = %+v", r.Attendees)
+	}
+	b, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"attendees"`) || !strings.Contains(string(b), `"bob"`) {
+		t.Fatalf("marshaled record missing attendees: %s", b)
+	}
+}

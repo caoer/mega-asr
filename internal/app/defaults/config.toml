@@ -224,6 +224,8 @@
 
 [meeting.drain]
 # notify = []                # a program the one-line failure report is appended to, e.g. ["ccc-telegram", "sendAsBot"]; empty only logs it
+# concurrency = 2            # records processed in parallel (1 to 16; CAS claim and the ingest's lock keep it safe)
+# stage_alert = "20m"        # alert once when a stage makes no progress for this long; "0s" disables
 
 # The iPhone remote: a paired iPhone (and the watch through it) starts a take
 # here, stops it to paste or to paste and press Return, or cancels it. A phone

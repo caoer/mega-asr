@@ -15,6 +15,10 @@ import (
 
 // serverStages are the drain's stages over the page: pull and process
 // (one resident ASR shared by every record of the run) and align. Each writes its own fields onto the record.
+// Serial step reason: cfg.Transcriber() (*asr.Resident) serializes individual
+// FunASR chunk calls through a mutex on one resident llama-funasr-cli process
+// (8 threads) so parallel drain workers do not oversubscribe CPU or duplicate
+// model RAM while pull, decode, names, summary, align and ingest run concurrently.
 func serverStages(ctx context.Context, cfg app.Config, c *pages.Client) (drain.Stages, func(), error) {
 	m := cfg.Meeting
 	root := cfg.ASR.FunASR.Root

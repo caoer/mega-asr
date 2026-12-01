@@ -217,9 +217,51 @@ func (s *Summarizer) ask(ctx context.Context, dir, system, text string) ([]byte,
 	var out, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("%s: %v: %s", s.Command[0], err, lastLine(stderr.String()))
+		// The claude CLI prints its real API/model error (e.g. GLM 429 [1310])
+		// in the stdout JSON envelope even when it exits non-zero; stderr often
+		// holds only a secondary warning such as unrecognized_model.
+		if msg, ok := jsonErrorMessage(out.Bytes()); ok {
+			return nil, fmt.Errorf("%s: %s", s.Command[0], msg)
+		}
+		tail := lastLine(stderr.String())
+		if tail == "" {
+			tail = lastLine(out.String())
+		}
+		return nil, fmt.Errorf("%s: %v: %s", s.Command[0], err, tail)
 	}
 	return out.Bytes(), nil
+}
+
+// jsonErrorMessage extracts the real error from claude's stdout JSON envelope
+// when is_error is true or api_error_status is non-zero.
+func jsonErrorMessage(out []byte) (string, bool) {
+	var res struct {
+		IsError   bool   `json:"is_error"`
+		Result    string `json:"result"`
+		APIStatus int    `json:"api_error_status"`
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		l := strings.TrimSpace(lines[i])
+		if !strings.HasPrefix(l, "{") {
+			continue
+		}
+		if json.Unmarshal([]byte(l), &res) != nil {
+			continue
+		}
+		if !res.IsError && res.APIStatus == 0 {
+			return "", false
+		}
+		msg := oneLine(res.Result)
+		if res.APIStatus != 0 && !strings.Contains(msg, fmt.Sprintf("%d", res.APIStatus)) {
+			msg = strings.TrimSpace(fmt.Sprintf("%d %s", res.APIStatus, msg))
+		}
+		if msg == "" {
+			return "", false
+		}
+		return msg, true
+	}
+	return "", false
 }
 
 // Stage is the drain's Summarize stage: the record gets display_title, and
@@ -449,6 +491,7 @@ func parseResult(out []byte) (string, Summary, error) {
 	var res struct {
 		IsError    bool    `json:"is_error"`
 		Result     string  `json:"result"`
+		APIStatus  int     `json:"api_error_status"`
 		USD        float64 `json:"total_cost_usd"`
 		ModelUsage map[string]struct {
 			InputTokens              int `json:"inputTokens"`
@@ -474,8 +517,12 @@ func parseResult(out []byte) (string, Summary, error) {
 		sum.InTokens += u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens
 		sum.OutTokens += u.OutputTokens
 	}
-	if res.IsError {
-		return "", sum, fmt.Errorf("claude: %s", oneLine(res.Result))
+	if res.IsError || res.APIStatus != 0 {
+		msg := oneLine(res.Result)
+		if res.APIStatus != 0 && !strings.Contains(msg, fmt.Sprintf("%d", res.APIStatus)) {
+			msg = strings.TrimSpace(fmt.Sprintf("%d %s", res.APIStatus, msg))
+		}
+		return "", sum, fmt.Errorf("claude: %s", msg)
 	}
 	return res.Result, sum, nil
 }

@@ -588,7 +588,9 @@ func TestNewestFirstAndRelisted(t *testing.T) {
 		}
 		return pull(ctx, id)
 	}
-	newDrain(m, st, "h:1", l).Tick(context.Background())
+	d := newDrain(m, st, "h:1", l)
+	d.Concurrency = 1 // serial order test
+	d.Tick(context.Background())
 	var pulls []string
 	for _, c := range f.calls {
 		if strings.HasPrefix(c, "pull ") {
@@ -676,7 +678,9 @@ func TestActionMidTickIsTakenInTheSameTick(t *testing.T) {
 		f.note("ingest")
 		return Wiki{Page: "p", Commit: "c"}, nil
 	}
-	newDrain(m, st, "h:1", l).Tick(context.Background())
+	d := newDrain(m, st, "h:1", l)
+	d.Concurrency = 1 // serial order test
+	d.Tick(context.Background())
 	if got := strings.Join(f.calls, ","); !strings.HasSuffix(got, "align 1-backfill redo=false,ingest,pull 2-new,ingest") {
 		t.Fatalf("%q", got)
 	}
@@ -900,5 +904,105 @@ func TestTestRecordIsNeverIngested(t *testing.T) {
 	}
 	if strings.Contains(strings.Join(f.calls, ","), "ingest") {
 		t.Fatalf("ingested: %q", f.calls)
+	}
+}
+
+func TestParallelDrainDefaultConcurrency(t *testing.T) {
+	m, f, l := newMem(), &fake{}, &logs{}
+	uploaded(m, t, "a", nil)
+	uploaded(m, t, "b", nil)
+	st := f.stages(false)
+	started := make(chan string, 2)
+	release := make(chan struct{})
+	st.Process = func(ctx context.Context, id, dir string) error {
+		f.note("process " + id)
+		started <- id
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	d := newDrain(m, st, "h:1", l)
+	if d.Concurrency < 2 {
+		t.Fatalf("default Concurrency = %d, want >= 2", d.Concurrency)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := d.Tick(context.Background())
+		done <- err
+	}()
+	// Both records must enter Process concurrently before either is released.
+	for range 2 {
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			close(release)
+			t.Fatal("records did not run in parallel")
+		}
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if m.rec(t, "a")["state"] != "aligned" || m.rec(t, "b")["state"] != "aligned" {
+		t.Fatalf("states: a=%v b=%v", m.rec(t, "a")["state"], m.rec(t, "b")["state"])
+	}
+}
+
+func TestStageStallNotifiesOncePerStage(t *testing.T) {
+	m, f, l := newMem(), &fake{}, &logs{}
+	uploaded(m, t, "slow", map[string]any{"title": "Slow Sync"})
+	st := f.stages(false)
+	var mu sync.Mutex
+	var notes []string
+	notified := make(chan string, 4)
+	st.Process = func(ctx context.Context, id, dir string) error {
+		select {
+		case <-notified:
+			// Wait a bit longer to verify it does not spam twice in the same stage.
+			time.Sleep(60 * time.Millisecond)
+			return nil
+		case <-time.After(2 * time.Second):
+			return errors.New("timed out waiting for stall alert")
+		}
+	}
+	d := newDrain(m, st, "h:1", l)
+	d.StageAlert = 40 * time.Millisecond
+	d.Notify = func(line string) {
+		mu.Lock()
+		notes = append(notes, line)
+		mu.Unlock()
+		notified <- line
+	}
+	if _, err := d.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(notes) != 1 || !strings.Contains(notes[0], "stuck in stage asr") || !strings.Contains(notes[0], "rec.slow") {
+		t.Fatalf("notes = %q", notes)
+	}
+}
+
+func TestFeishuSkipsLocalProcessWhenTranscriptPresent(t *testing.T) {
+	m, f, l := newMem(), &fake{}, &logs{}
+	uploaded(m, t, "fs1", map[string]any{"source": "feishu", "started": t0.Add(-time.Hour).Format(time.RFC3339), "duration_s": 600.0})
+	st := f.stages(true)
+	feishuPulls(t, &st, map[string][]string{"fs1": {"Alice", "Bob"}})
+	d := newDrain(m, st, "h:1", l)
+	d.IngestSources = append(d.IngestSources, "feishu")
+	d.FeishuSince = t0.Add(-24 * time.Hour)
+	if _, err := d.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range f.calls {
+		if c == "process fs1" {
+			t.Fatalf("local FunASR Process ran on Feishu record with transcript: %q", f.calls)
+		}
+	}
+	if r := m.rec(t, "fs1"); r["state"] != "ingested" {
+		t.Fatalf("fs1 state = %v", r["state"])
 	}
 }

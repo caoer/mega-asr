@@ -34,6 +34,7 @@ func drainCmd(o app.LoadOpts, args []string) error {
 	fs := flag.NewFlagSet("drain", flag.ContinueOnError)
 	every := fs.Duration("every", 0, "tick this often until stopped; 0 runs one tick")
 	most := fs.Int("max", 0, "claim at most this many records a tick; 0 is no limit")
+	concurrency := fs.Int("concurrency", 0, "records processed in parallel; 0 uses meeting.drain.concurrency (default 2)")
 	watch := fs.Bool("watch", false, "run until stopped, ticking on the page's live socket: on a write to the queue or a record, and when timed work falls due")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -81,6 +82,11 @@ func drainCmd(o app.LoadOpts, args []string) error {
 	}
 	d := drain.New(c, st, fmt.Sprintf("%s:%d", hostName(), os.Getpid()))
 	d.State, d.Notify, d.Logf, d.IngestSources, d.Max = drainState(m), notify, log.Printf, m.Ingest.Sources, *most
+	d.Concurrency = m.Drain.Concurrency
+	if *concurrency > 0 {
+		d.Concurrency = *concurrency
+	}
+	d.StageAlert = time.Duration(m.Drain.StageAlert)
 	d.FeishuSince, _ = m.Ingest.Since() // valid: app.Load checked it
 	d.MinDuration = time.Duration(m.Ingest.MinDuration)
 	d.Forget = forget(m.Data)

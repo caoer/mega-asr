@@ -395,3 +395,28 @@ func TestDrainSummarizes(t *testing.T) {
 		t.Fatalf("notes %q", notes)
 	}
 }
+
+func TestSummarizerExtractsJSONErrorOnNonZeroExit(t *testing.T) {
+	dir := t.TempDir()
+	writeJSON(t, filepath.Join(dir, "segments.json"), []map[string]any{{"speaker": "mic", "start_s": 1.0, "text": "hello world"}})
+	script := filepath.Join(dir, "fake-claude.sh")
+	body := `#!/bin/sh
+echo "warning: unrecognized_model" >&2
+echo '{"type":"result","is_error":true,"result":"API Error: Request rejected (429) · [1310] quota exceeded","api_error_status":429}'
+exit 1
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sm := &Summarizer{Command: []string{"sh", script}, Model: "glm-5.3[1m]", MaxChars: 4000}
+	_, err := sm.Summarize(context.Background(), dir, map[string]any{"id": "r1", "source": "mac", "title": "t", "started": "2026-12-01T01:00:00Z"})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(err.Error(), "429") || !strings.Contains(err.Error(), "[1310]") {
+		t.Fatalf("expected stdout JSON error with 429/[1310], got: %v", err)
+	}
+	if strings.Contains(err.Error(), "unrecognized_model") {
+		t.Fatalf("should not report misleading stderr warning when stdout JSON has error: %v", err)
+	}
+}

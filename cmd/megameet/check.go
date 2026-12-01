@@ -93,10 +93,13 @@ func checkDir(dir string) (summary string, missing []string) {
 	if len(m.Tracks) == 0 && !transcriptOnly {
 		miss("tracks: meta.toml lists none")
 	}
+	feishuHasTurns := false
 	switch m.Source {
 	case "feishu":
 		if !jsonHas(filepath.Join(dir, "feishu-transcript.json"), "segments") {
 			miss("feishu-transcript.json (Feishu's turns)")
+		} else {
+			feishuHasTurns = true
 		}
 	case "room":
 		if _, err := os.Stat(filepath.Join(dir, "doa.jsonl")); err != nil {
@@ -104,7 +107,7 @@ func checkDir(dir string) (summary string, missing []string) {
 		}
 	}
 	segs := 0
-	if !transcriptOnly {
+	if !transcriptOnly && !feishuHasTurns {
 		var s []json.RawMessage
 		b, err := os.ReadFile(filepath.Join(dir, "segments.json"))
 		if err == nil {
@@ -116,6 +119,18 @@ func checkDir(dir string) (summary string, missing []string) {
 		segs = len(s)
 		if _, err := os.Stat(filepath.Join(dir, "transcript.md")); err != nil {
 			miss("transcript.md (megameet process)")
+		}
+	} else if feishuHasTurns {
+		var s []json.RawMessage
+		if b, err := os.ReadFile(filepath.Join(dir, "segments.json")); err == nil && json.Unmarshal(b, &s) == nil {
+			segs = len(s)
+		} else {
+			var ft struct {
+				Segments []json.RawMessage `json:"segments"`
+			}
+			if b, err := os.ReadFile(filepath.Join(dir, "feishu-transcript.json")); err == nil && json.Unmarshal(b, &ft) == nil {
+				segs = len(ft.Segments)
+			}
 		}
 	}
 	return fmt.Sprintf("%s, %d track(s), %d segment(s)", m.Source, len(m.Tracks), segs), missing

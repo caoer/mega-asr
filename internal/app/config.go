@@ -496,9 +496,12 @@ type MeetingNamesConfig struct {
 	WindowChars int      `toml:"window_chars"` // characters of consecutive segments one call reads
 }
 
-// MeetingDrainConfig is the server's: how it reports a failed record.
+// MeetingDrainConfig is the server's: how it reports a failed record and runs
+// concurrent jobs.
 type MeetingDrainConfig struct {
-	Notify []string `toml:"notify"` // a program the one-line failure report is appended to as its last argument (["ccc-telegram", "sendAsBot"]); empty logs only
+	Notify      []string `toml:"notify"`      // a program the one-line failure report is appended to as its last argument (["ccc-telegram", "sendAsBot"]); empty logs only
+	Concurrency int      `toml:"concurrency"` // records processed in parallel (default 2; CAS claim and the ingest's lock keep it safe)
+	StageAlert  Duration `toml:"stage_alert"` // alert once when a stage makes no progress for this long (default 20m; 0 disables)
 }
 
 // MeetingPageConfig names the ccc-pages page that holds the registry and
@@ -560,7 +563,7 @@ func Default() Config {
 			Ingest:  MeetingIngestConfig{Command: []string{}, Sources: []string{"mac", "room", "phone", "file"}, MinDuration: Duration(2 * time.Minute), AssetsRemote: "origin"},
 			Summary: MeetingSummaryConfig{Command: []string{}, Model: "claude-haiku-4-5", MaxChars: 40000},
 			Names:   MeetingNamesConfig{Command: []string{}, Effort: "medium", Concurrency: 4, WindowChars: 200},
-			Drain:   MeetingDrainConfig{Notify: []string{}},
+			Drain:   MeetingDrainConfig{Notify: []string{}, Concurrency: 2, StageAlert: Duration(20 * time.Minute)},
 		},
 		MicServer: MicServerConfig{Listen: ":7866", State: filepath.Join(stateHome(), "megavoice", "mic"), AdminGroup: "megavoice-mic"},
 		Remote:    RemoteConfig{Listen: ":7867", State: filepath.Join(stateHome(), "megavoice", "remote")},
@@ -956,6 +959,12 @@ func (c Config) validate() []string {
 	}
 	if m.Names.WindowChars < 50 {
 		bad("meeting.names.window_chars", "%d is below 50", m.Names.WindowChars)
+	}
+	if n := m.Drain.Concurrency; n < 1 || n > 16 {
+		bad("meeting.drain.concurrency", "%d is not 1 to 16", n)
+	}
+	if m.Drain.StageAlert < 0 {
+		bad("meeting.drain.stage_alert", "must not be negative")
 	}
 	if m.Summary.MaxChars < 1000 {
 		bad("meeting.summary.max_chars", "%d is below 1000", m.Summary.MaxChars)

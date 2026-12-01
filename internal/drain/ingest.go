@@ -46,6 +46,13 @@ type Ingester struct {
 	out map[string]string // id → its current run folder, for Status
 }
 
+// Attendee is a known meeting participant passed from rec.attendees to
+// the ingest independently of diarization speaker labels.
+type Attendee struct {
+	Name   string `json:"name,omitempty"`
+	Person string `json:"person,omitempty"`
+}
+
 // Record is the ingest's input.
 type Record struct {
 	ID        string            `json:"id"`
@@ -54,8 +61,9 @@ type Record struct {
 	Started   string            `json:"started"`
 	DurationS float64           `json:"duration_s,omitempty"`
 	Engine    string            `json:"engine"`
-	Speakers  map[string]string `json:"speakers,omitempty"` // label → name
-	Persons   map[string]string `json:"-"`                  // label → person page slug, where the record names one
+	Speakers  map[string]string `json:"speakers,omitempty"`  // label → name
+	Persons   map[string]string `json:"-"`                   // label → person page slug, where the record names one
+	Attendees []Attendee        `json:"attendees,omitempty"` // known attendees independent of speaker labels
 	Turns     []Turn            `json:"turns"`
 	Media     []Media           `json:"media"`
 	URL       string            `json:"url,omitempty"` // the original: a Feishu minute's page
@@ -136,6 +144,23 @@ func BuildRecord(dir string, rec map[string]any) (Record, error) {
 					r.Persons = map[string]string{}
 				}
 				r.Persons[role] = person
+			}
+		}
+	}
+	if atts, ok := rec["attendees"].([]any); ok {
+		for _, x := range atts {
+			switch v := x.(type) {
+			case string:
+				if name := strings.TrimSpace(v); name != "" {
+					r.Attendees = append(r.Attendees, Attendee{Name: name})
+				}
+			case map[string]any:
+				name, _ := v["name"].(string)
+				person, _ := v["person"].(string)
+				name, person = strings.TrimSpace(name), strings.TrimSpace(person)
+				if name != "" || person != "" {
+					r.Attendees = append(r.Attendees, Attendee{Name: name, Person: person})
+				}
 			}
 		}
 	}

@@ -37,9 +37,10 @@ type Record struct {
 	Title     string    `json:"title,omitempty"`
 	Started   time.Time `json:"started"`
 	Stopped   time.Time `json:"stopped,omitzero"`
-	DurationS float64   `json:"duration_s,omitempty"`
-	Speakers  []Speaker `json:"speakers,omitempty"`
-	Apps      []string  `json:"apps,omitempty"`
+	DurationS float64    `json:"duration_s,omitempty"`
+	Speakers  []Speaker  `json:"speakers,omitempty"`
+	Attendees []Attendee `json:"attendees,omitempty"`
+	Apps      []string   `json:"apps,omitempty"`
 	Files     []File    `json:"files,omitempty"`
 	Feishu    *Feishu   `json:"feishu,omitempty"`
 	State     string    `json:"state"`
@@ -59,8 +60,33 @@ type Record struct {
 }
 
 type Speaker struct {
-	Name string `json:"name,omitempty"`
-	Role string `json:"role,omitempty"`
+	Name   string `json:"name,omitempty"`
+	Role   string `json:"role,omitempty"`
+	Person string `json:"person,omitempty"`
+}
+
+// Attendee is a known meeting participant independent of diarization speaker
+// labels (e.g. from a calendar invite or file upload). It unmarshals from
+// either a plain name string or {"name": "...", "person": "..."}.
+type Attendee struct {
+	Name   string `json:"name,omitempty"`
+	Person string `json:"person,omitempty"`
+}
+
+func (a *Attendee) UnmarshalJSON(data []byte) error {
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		a.Name = s
+		a.Person = ""
+		return nil
+	}
+	type plain Attendee
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	*a = Attendee(p)
+	return nil
 }
 
 // File is one /f/ object of the record; its file@1 record carries
