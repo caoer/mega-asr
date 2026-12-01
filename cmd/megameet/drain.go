@@ -77,7 +77,7 @@ func drainCmd(o app.LoadOpts, args []string) error {
 		st.Summarize = sm.Stage
 	}
 	if len(m.Names.Command) > 0 {
-		st.Names = namer(m.Names, c).Stage
+		st.Names = namer(m.Names, c, notify).Stage
 	}
 	d := drain.New(c, st, fmt.Sprintf("%s:%d", hostName(), os.Getpid()))
 	d.State, d.Notify, d.Logf, d.IngestSources, d.Max = drainState(m), notify, log.Printf, m.Ingest.Sources, *most

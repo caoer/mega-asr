@@ -4,11 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/caoer/mega-asr/internal/names"
 )
 
 // The people are made up.
@@ -168,5 +174,149 @@ func TestPageNamedPersonQueuesANamesPass(t *testing.T) {
 	}
 	if rec := m.rec(t, "b"); rec["state"] != "ingested" || rec["action"] != nil || m.has("q.b") || m.has("q.never") {
 		t.Fatalf("record %v", rec)
+	}
+}
+
+// 401/403 and auth-expired errors refuse like a rate limit so the pass stops
+// instead of retrying every window; 500 stays a per-window failure.
+func TestCLIRefusesAuthFailure(t *testing.T) {
+	dir := t.TempDir()
+	mk := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	cases := []struct {
+		name    string
+		script  string
+		refused bool
+		want    string
+	}{
+		{
+			name:    "json-401",
+			script:  `printf '%s\n' '{"is_error":true,"api_error_status":401,"result":"Codex auth expired or invalid. Run codex login and retry."}'`,
+			refused: true,
+			want:    "401 Codex auth expired or invalid",
+		},
+		{
+			name:    "json-403",
+			script:  `printf '%s\n' '{"is_error":true,"api_error_status":403,"result":"Forbidden"}'`,
+			refused: true,
+			want:    "403 Forbidden",
+		},
+		{
+			name:    "json-refresh-token",
+			script:  `printf '%s\n' '{"is_error":true,"api_error_status":0,"result":"refresh_token_invalidated"}'`,
+			refused: true,
+			want:    "refresh_token_invalidated",
+		},
+		{
+			name:    "stderr-auth-no-json",
+			script:  `echo "error: Codex auth expired or invalid" >&2; exit 1`,
+			refused: true,
+			want:    "Codex auth expired or invalid",
+		},
+		{
+			name:    "json-500-not-refused",
+			script:  `printf '%s\n' '{"is_error":true,"api_error_status":500,"result":"internal server error"}'`,
+			refused: false,
+			want:    "500 internal server error",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := mk(tc.name+".sh", tc.script)
+			_, err := CLI([]string{cmd}, "", 5*time.Second)(context.Background(), "sys", "user")
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			if got := errors.Is(err, names.ErrRefused); got != tc.refused {
+				t.Fatalf("ErrRefused = %v, want %v (err: %v)", got, tc.refused, err)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err %q does not contain %q", err.Error(), tc.want)
+			}
+		})
+	}
+}
+
+// On an auth failure, Stage stops the pass after the first window, logs one
+// line naming the auth failure, and records names.refused so NamesPending
+// re-runs once auth is restored.
+func TestNamerStageStopsAndLogsOnAuthFailure(t *testing.T) {
+	dir := t.TempDir()
+	segs := make([]map[string]any, 10)
+	for i := range segs {
+		segs[i] = map[string]any{"track": "media", "speaker": "S1", "start_s": float64(i), "end_s": float64(i + 1), "raw": "小西", "text": "小西", "engine": "funasr"}
+	}
+	writeJSONFile(t, filepath.Join(dir, "segments.json"), segs)
+	cmd := filepath.Join(dir, "fake-401.sh")
+	if err := os.WriteFile(cmd, []byte("#!/bin/sh\nprintf '%s\\n' '{\"is_error\":true,\"api_error_status\":401,\"result\":\"Codex auth expired or invalid\"}'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	baseCall := CLI([]string{cmd}, "", 5*time.Second)
+	var logs, notices []string
+	n := &Namer{
+		Command:     []string{cmd},
+		Concurrency: 1,
+		WindowChars: 1,
+		Index:       func(context.Context) ([]byte, error) { return []byte(namesIndex), nil },
+		Publish:     func(context.Context, string, string, bool) error { return nil },
+		Notify:      func(line string) { notices = append(notices, line) },
+		Logf:        func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
+		call: func(ctx context.Context, sys, user string) (string, error) {
+			calls.Add(1)
+			return baseCall(ctx, sys, user)
+		},
+	}
+	rec := map[string]any{"id": "r401", "source": "file", "speakers": speakers(map[string]any{"role": "S1", "name": "Speaker 1"})}
+	patch, err := n.Stage(context.Background(), "r401", dir, rec, nil)
+	if err != nil {
+		t.Fatalf("Stage: %v", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("calls = %d, want 1 (should stop after first 401)", got)
+	}
+	if len(logs) != 1 || !strings.Contains(logs[0], "refused:") || !strings.Contains(logs[0], "401 Codex auth expired or invalid") {
+		t.Fatalf("logs = %q, want one line naming the 401 auth failure", logs)
+	}
+	if len(notices) != 1 || !strings.Contains(notices[0], "names pass stopped") || !strings.Contains(notices[0], "401 Codex auth expired or invalid") {
+		t.Fatalf("notices = %q, want one notify line naming the 401 auth failure", notices)
+	}
+	if err := patch(rec); err != nil {
+		t.Fatal(err)
+	}
+	if pending, _ := NamesPending(rec); !pending {
+		t.Fatalf("NamesPending = false after refused pass; rec[names]=%v", rec["names"])
+	}
+}
+
+// When every window fails without an explicit refusal (e.g. repeated 500s),
+// Stage still notifies through meeting.drain.notify instead of passing silently.
+func TestNamerStageNotifiesWhenAllWindowsFail(t *testing.T) {
+	dir := t.TempDir()
+	writeJSONFile(t, filepath.Join(dir, "segments.json"), []map[string]any{
+		{"track": "media", "speaker": "S1", "start_s": 0.0, "end_s": 1.0, "raw": "小西", "text": "小西", "engine": "funasr"},
+		{"track": "media", "speaker": "S1", "start_s": 1.0, "end_s": 2.0, "raw": "明元", "text": "明元", "engine": "funasr"},
+	})
+	var notices []string
+	n := &Namer{
+		Command:     []string{"model"},
+		Concurrency: 1,
+		WindowChars: 1,
+		Index:       func(context.Context) ([]byte, error) { return []byte(namesIndex), nil },
+		Publish:     func(context.Context, string, string, bool) error { return nil },
+		Notify:      func(line string) { notices = append(notices, line) },
+		call:        func(context.Context, string, string) (string, error) { return "", errors.New("model: 500 boom") },
+	}
+	rec := map[string]any{"id": "r500", "source": "file", "speakers": speakers(map[string]any{"role": "S1", "name": "Speaker 1"})}
+	if _, err := n.Stage(context.Background(), "r500", dir, rec, nil); err != nil {
+		t.Fatalf("Stage: %v", err)
+	}
+	if len(notices) != 1 || !strings.Contains(notices[0], "failed all 2/2 windows") {
+		t.Fatalf("notices = %q, want all-windows-failed notify", notices)
 	}
 }

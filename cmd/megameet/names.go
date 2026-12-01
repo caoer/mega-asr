@@ -22,10 +22,10 @@ import (
 
 // namer is the drain's names pass over the page c: the people index read
 // from its people.index record, the results published onto the record.
-func namer(nc app.MeetingNamesConfig, c *pages.Client) *drain.Namer {
+func namer(nc app.MeetingNamesConfig, c *pages.Client, notify func(string)) *drain.Namer {
 	return &drain.Namer{
 		Command: nc.Command, Effort: nc.Effort, Concurrency: nc.Concurrency, WindowChars: nc.WindowChars,
-		Timeout: 5 * time.Minute, Logf: log.Printf,
+		Timeout: 5 * time.Minute, Notify: notify, Logf: log.Printf,
 		Index: func(ctx context.Context) ([]byte, error) {
 			o, err := c.Record(ctx, "people.index")
 			if err != nil {
@@ -78,7 +78,7 @@ func namesCmd(o app.LoadOpts, args []string) error {
 		if err != nil {
 			return err
 		}
-		n = namer(nc, c)
+		n = namer(nc, c, nil)
 	}
 	var fo []string
 	for _, s := range strings.Split(*focus, ",") {

@@ -61,6 +61,7 @@ type Namer struct {
 	// Publish puts what the pass left in dir on the record: names.json, and
 	// segments.json and transcript.md when ours changed.
 	Publish func(ctx context.Context, id, dir string, ours bool) error
+	Notify  func(string)
 	Logf    func(format string, args ...any)
 	Now     func() time.Time
 
@@ -119,6 +120,11 @@ func (n *Namer) Stage(ctx context.Context, id, dir string, rec map[string]any, f
 	}
 	n.logf("names rec.%s: %d windows, %d calls, %d failed, %d texts changed, %d edits refused by the guards, %.0f s%s",
 		id, rep.Windows, rep.Calls, rep.Failed, len(rep.Changes), len(rep.Dropped), rep.WallS, map[bool]string{true: "; refused: " + rep.Refused}[rep.Refused != ""])
+	if rep.Refused != "" {
+		n.notify(fmt.Sprintf("megameet: rec.%s: names pass stopped (%s); %d/%d windows skipped", id, oneLine(rep.Refused), rep.Windows-rep.Calls, rep.Windows))
+	} else if rep.Calls == 0 && rep.Failed > 0 {
+		n.notify(fmt.Sprintf("megameet: rec.%s: names pass failed all %d/%d windows (0 succeeded)", id, rep.Failed, rep.Windows))
+	}
 	sum := map[string]any{"at": rep.At, "people": rep.People, "changes": len(rep.Changes), "calls": rep.Calls, "failed": rep.Failed}
 	if rep.Refused != "" {
 		sum["refused"] = rep.Refused
@@ -311,8 +317,13 @@ func writeFile(path string, b []byte) error {
 	return os.Rename(tmp, path)
 }
 
-// limitRE is a reply or error that reads as the account refusing.
+// limitRE is a reply or error that reads as the account refusing on rate or quota.
 var limitRE = regexp.MustCompile(`(?i)rate.?limit|usage.?limit|quota|too many requests|limit reached|\b429\b`)
+
+// authRE is a reply or error that reads as the account's auth being expired,
+// invalid, or rejected. Retrying every remaining window on a dead login only
+// stalls the drain; the pass stops and names the auth failure.
+var authRE = regexp.MustCompile(`(?i)auth\s+expired|expired\s+or\s+invalid|invalid_refresh_token|refresh_token_invalidated|refresh_token_reused|authentication_error|invalid\s+api\s+key|not\s+logged\s+in|codex\s+login|unauthorized|\b401\b|\b403\b`)
 
 // CLI calls the model through a headless Claude Code launcher, one process
 // a call: the user message on stdin, the prompt as the system prompt, no
@@ -354,14 +365,21 @@ func cliCall(ctx context.Context, command []string, effort string, timeout time.
 	}
 	if !found {
 		tail := lastLine(stderr.String())
-		if limitRE.MatchString(tail) || limitRE.MatchString(out.String()) {
-			return "", fmt.Errorf("%w: %s", names.ErrRefused, tail)
+		if tail == "" {
+			tail = lastLine(out.String())
+		}
+		combined := stderr.String() + "\n" + out.String()
+		if limitRE.MatchString(combined) || authRE.MatchString(combined) {
+			return "", fmt.Errorf("%w: %s", names.ErrRefused, oneLine(tail))
 		}
 		return "", fmt.Errorf("%s: %v: no JSON result: %s", command[0], runErr, tail)
 	}
 	if res.IsError || res.APIStatus != 0 {
 		msg := oneLine(res.Result)
-		if res.APIStatus == 429 || limitRE.MatchString(msg) {
+		if res.APIStatus == 401 || res.APIStatus == 403 || res.APIStatus == 429 || limitRE.MatchString(msg) || authRE.MatchString(msg) {
+			if res.APIStatus != 0 && !strings.Contains(msg, fmt.Sprintf("%d", res.APIStatus)) {
+				msg = strings.TrimSpace(fmt.Sprintf("%d %s", res.APIStatus, msg))
+			}
 			return "", fmt.Errorf("%w: %s", names.ErrRefused, msg)
 		}
 		return "", fmt.Errorf("%s: %d %s", command[0], res.APIStatus, msg)
@@ -372,5 +390,11 @@ func cliCall(ctx context.Context, command []string, effort string, timeout time.
 func (n *Namer) logf(format string, args ...any) {
 	if n.Logf != nil {
 		n.Logf(format, args...)
+	}
+}
+
+func (n *Namer) notify(line string) {
+	if n.Notify != nil {
+		n.Notify(line)
 	}
 }
