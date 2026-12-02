@@ -40,6 +40,10 @@ type Client struct {
 	Ledger    string // multipart uploads in flight, for resume; "" resumes nothing across runs
 	PartBytes int64  // multipart part size
 	HTTP      *http.Client
+	DoorOff   bool // skip the host's cccd page door (tests)
+
+	doorOnce sync.Once
+	door     *pageDoor
 
 	mu      sync.Mutex
 	cookies map[string]string // name → value
@@ -405,6 +409,13 @@ func (c *Client) CAS(ctx context.Context, key, schema string, data any, version 
 		return 0, err
 	}
 	body, _ := json.Marshal(Value{Schema: schema, Data: d})
+	if door := c.getDoor(); door != nil {
+		if v, err := door.cas(ctx, c, key, body, version); err == nil {
+			return v, nil
+		} else if !errors.Is(err, errDoorFallback) {
+			return 0, err
+		}
+	}
 	resp, err := c.do(ctx, request{
 		method: http.MethodPut, path: "/d/" + c.Slug + "/" + key,
 		query:  url.Values{"v": {strconv.Itoa(version)}},
@@ -426,6 +437,13 @@ func (c *Client) CAS(ctx context.Context, key, schema string, data any, version 
 
 // Record reads one record; absent is a no_such_object *Error.
 func (c *Client) Record(ctx context.Context, key string) (Object, error) {
+	if door := c.getDoor(); door != nil {
+		if o, err := door.record(ctx, c, key); err == nil {
+			return o, nil
+		} else if !errors.Is(err, errDoorFallback) {
+			return Object{}, err
+		}
+	}
 	var o Object
 	resp, err := c.do(ctx, request{method: http.MethodGet, path: "/d/" + c.Slug + "/" + key})
 	if err != nil {
@@ -437,6 +455,13 @@ func (c *Client) Record(ctx context.Context, key string) (Object, error) {
 
 // Delete removes a record; absent is a no_such_object *Error.
 func (c *Client) Delete(ctx context.Context, key string) error {
+	if door := c.getDoor(); door != nil {
+		if err := door.del(ctx, c, key); err == nil {
+			return nil
+		} else if !errors.Is(err, errDoorFallback) {
+			return err
+		}
+	}
 	resp, err := c.do(ctx, request{method: http.MethodDelete, path: "/d/" + c.Slug + "/" + key})
 	if err != nil {
 		return err
@@ -448,6 +473,13 @@ func (c *Client) Delete(ctx context.Context, key string) error {
 // List reads every record whose key starts with prefix, with its value,
 // following the cursor.
 func (c *Client) List(ctx context.Context, prefix string) ([]Object, error) {
+	if door := c.getDoor(); door != nil {
+		if all, err := door.list(ctx, c, prefix); err == nil {
+			return all, nil
+		} else if !errors.Is(err, errDoorFallback) {
+			return nil, err
+		}
+	}
 	var all []Object
 	after := ""
 	for {
