@@ -67,3 +67,22 @@ func TestRechecking(t *testing.T) {
 		t.Errorf("full list: %d terms, last %q", len(hw), hw[len(hw)-2:])
 	}
 }
+
+// A recheck's decode is taken where the trigger stood and nowhere else:
+// what the hot word moved in the rest of the clip keeps its first decode.
+func TestRecheckIsTakenAtItsTrigger(t *testing.T) {
+	for _, c := range []struct{ first, again, want string }{
+		// the word put right; a word dropped, a numeral and a comma moved elsewhere
+		{"我们的social发布跟挖挖机一样，先订30台。", "我们的发布跟娃娃机一样先订三十台。", "我们的social发布跟娃娃机一样，先订30台。"},
+		// the trigger in another case, and a change that only overlaps it
+		{"open the Mac Boys app now", "open the Mega Voice app, now", "open the Mega Voice app now"},
+		// the second decode kept the heard form: the first decode stands whole
+		{"他说挖挖机坏了，明天修", "他说挖挖机坏了明天修。", "他说挖挖机坏了，明天修"},
+		// every instance of the trigger
+		{"挖挖机和挖挖机", "娃娃机和娃娃机", "娃娃机和娃娃机"},
+	} {
+		if got := adopt(c.first, c.again, []string{"挖挖机", "mac boys"}); got != c.want {
+			t.Errorf("adopt(%q, %q) = %q, want %q", c.first, c.again, got, c.want)
+		}
+	}
+}

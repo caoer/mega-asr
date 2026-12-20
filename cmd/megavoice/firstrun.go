@@ -32,10 +32,37 @@ type fetcher interface {
 	Fetch(ctx context.Context, ref string, header http.Header) (*http.Response, error)
 }
 
+// pinnedModels are app.Models at their public source, Hugging Face at a
+// fixed revision: the bytes runtime/funasr-root.nix pins. A channel build
+// with no release page downloads these.
+var pinnedModels = func() []modelFile {
+	const nano, vad = "FunAudioLLM/Fun-ASR-Nano-GGUF/resolve/46e849502a867080d66d351b8dfb1018b607e509/", "FunAudioLLM/fsmn-vad-GGUF/resolve/6840bae4c5c92ee8c04faaf4db23dd0105098d7f/"
+	hf := func(at, name, sum string, size int64) modelFile {
+		return modelFile{Name: name, URL: "https://huggingface.co/" + at + name, SHA256: sum, Size: size}
+	}
+	return []modelFile{
+		hf(nano, "funasr-encoder-f16.gguf", "f92f91d01a24fbed6c863495b2ee8c6a6788144a02858b75743f0946668de8a2", 469331008),
+		hf(nano, "qwen3-0.6b-q8_0.gguf", "819f385dc0e035dccc3d9e7edaf6b7b044b8ba7ace63cbcbf84c7e397eecbf27", 804753280),
+		hf(vad, "fsmn-vad.gguf", "1270f2559c495f4e7b6e739541151027d360761a3fda43fc147034f5719f5479", 1720512),
+	}
+}()
+
+// direct GETs an absolute URL as it is, with no grant: pinnedModels' fetcher.
+type direct struct{}
+
+func (direct) Fetch(ctx context.Context, ref string, header http.Header) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ref, nil)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range header {
+		req.Header[k] = v
+	}
+	return http.DefaultClient.Do(req)
+}
+
 // fetchModels downloads the named model files into root/models from the
-// release page: each goes to <name>.part, resumed by Range after an
-// interruption, is checked against the record's sha256 and only then renamed
-// into place. progress gets the bytes on disk and the total.
+// release page, whose record lists them (fetchFiles).
 func fetchModels(ctx context.Context, f fetcher, root string, names []string, progress func(done, total int64)) error {
 	resp, err := f.Fetch(ctx, modelsRef, http.Header{"Accept": {"application/json"}})
 	if err != nil {
@@ -52,6 +79,14 @@ func fetchModels(ctx context.Context, f fetcher, root string, names []string, pr
 	if err != nil {
 		return fmt.Errorf("models record: %w", err)
 	}
+	return fetchFiles(ctx, f, root, names, set.Files, progress)
+}
+
+// fetchFiles downloads the named files of set into root/models: each goes to
+// <name>.part, resumed by Range after an interruption, is checked against
+// its sha256 and only then renamed into place. progress gets the bytes on
+// disk and the total.
+func fetchFiles(ctx context.Context, f fetcher, root string, names []string, set []modelFile, progress func(done, total int64)) error {
 	dir := filepath.Join(root, "models")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -60,7 +95,7 @@ func fetchModels(ctx context.Context, f fetcher, root string, names []string, pr
 	var total, done int64
 	for _, n := range names {
 		i := -1
-		for j, m := range set.Files {
+		for j, m := range set {
 			if m.Name == n {
 				i = j
 			}
@@ -68,10 +103,10 @@ func fetchModels(ctx context.Context, f fetcher, root string, names []string, pr
 		if i < 0 {
 			return fmt.Errorf("models record lists no %s", n)
 		}
-		want = append(want, set.Files[i])
-		total += set.Files[i].Size
+		want = append(want, set[i])
+		total += set[i].Size
 		if fi, err := os.Stat(filepath.Join(dir, n+".part")); err == nil {
-			done += min(fi.Size(), set.Files[i].Size)
+			done += min(fi.Size(), set[i].Size)
 		}
 	}
 	progress(done, total)

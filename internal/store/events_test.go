@@ -183,3 +183,33 @@ func TestRecent(t *testing.T) {
 		t.Fatalf("Recent(2) = %+v", recs)
 	}
 }
+
+// After the Mac moves from Beijing to New York, the morning takes named on
+// New York's clock began after the evening ones named on Beijing's: Latest
+// gives them first, though their names sort lower.
+func TestLatestAcrossATimeZoneChange(t *testing.T) {
+	s := Store{Dir: t.TempDir()}
+	beijing, newYork := time.FixedZone("CST", 8*3600), time.FixedZone("EST", -5*3600)
+	took := func(at time.Time) {
+		t.Helper()
+		if err := Append(filepath.Join(s.Dir, at.Format("20060102-150405")), Event{At: at, Ev: "start"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	took(time.Date(2026, 12, 10, 17, 50, 2, 0, beijing))
+	took(time.Date(2026, 12, 10, 17, 55, 2, 0, beijing))
+	took(time.Date(2026, 12, 10, 5, 10, 22, 0, newYork))
+	took(time.Date(2026, 12, 10, 8, 11, 18, 0, newYork))
+
+	recs, err := s.Latest(3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, r := range recs {
+		got = append(got, filepath.Base(r.Base))
+	}
+	if want := "20261210-081118 20261210-051022 20261210-175502"; strings.Join(got, " ") != want {
+		t.Fatalf("Latest(3) = %v, want %s", got, want)
+	}
+}

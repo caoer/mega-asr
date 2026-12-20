@@ -31,7 +31,14 @@ type QR struct {
 	Bits string `json:"bits"`
 }
 
-// PairURL is the URL a pairing QR code carries (doc.go).
+// PairLink is the https page the pairing URL opens: the phone app's
+// universal link, and the page that hands the link to the app when iOS shows
+// it in a browser (relay/src/pair.ts).
+const PairLink = "https://voice.0xtau.com/pair"
+
+// PairURL is the URL a pairing QR code and its copy button carry (doc.go):
+// the fields go in the fragment, which a browser never sends to a server.
+// Spaces are %20, so a reader that does not take + for a space reads them too.
 func PairURL(name string, port int, fp, secret string, ips []string) string {
 	q := url.Values{}
 	q.Set("v", "1")
@@ -42,7 +49,7 @@ func PairURL(name string, port int, fp, secret string, ips []string) string {
 	if len(ips) > 0 {
 		q.Set("ip", strings.Join(ips, ","))
 	}
-	return "megavoice://pair?" + q.Encode()
+	return PairLink + "#" + strings.ReplaceAll(q.Encode(), "+", "%20")
 }
 
 // NewPairing opens a pairing window with a fresh secret, replacing any live

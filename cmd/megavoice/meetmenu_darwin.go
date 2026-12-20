@@ -38,6 +38,8 @@ type meetMenu struct {
 	take     func() voiceTake       // the dictation take recording now
 	count    func() int             // the takes undelivered and not seen
 	release  func() string          // a staging build's update or model-download line; nil on a dev build
+	wechat   *wechatWatch           // WeChat recognition; nil in a menu without it
+	side     *mac.WebPanel          // the side window; nil in a menu without it
 	item     *mac.StatusItem
 	wake     chan struct{}
 
@@ -66,6 +68,7 @@ func meetMenuOf(o app.LoadOpts, running app.Config, take func() voiceTake, count
 	}
 	m.st.Voice.Running, m.st.Voice.Store = voiceOf(running), running.Store.Data
 	m.st.Voice.Staging = app.Channel != ""
+	m.st.Voice.NoFeed = app.FeedURL == ""
 	m.st.Voice.Update = running.Update.Command
 	return m
 }
@@ -226,6 +229,7 @@ func (m *meetMenu) readLocal() {
 		v.Compare = compareSettings{On: l.Compare.On, Engines: l.Compare.Engines}
 		v.Capture = l.Capture
 		v.Refine = refineOf(l.Refine)
+		v.WeChat = l.WeChat.On
 	}
 	m.mu.Unlock()
 }
@@ -462,6 +466,17 @@ func (m *meetMenu) do(a act) {
 				}
 			}()
 		}
+		if err == nil && a.key == "wechat.on" && m.wechat != nil {
+			on := a.arg == "true"
+			m.wechat.setOn(on)
+			if on {
+				go func() {
+					if why := askGrant(display()); why != nil {
+						m.note(why)
+					}
+				}()
+			}
+		}
 	case actExec:
 		go func() {
 			out, err := m.command(a.argv).CombinedOutput()
@@ -539,6 +554,8 @@ func (m *meetMenu) do(a act) {
 		m.note(err)
 	case actKey:
 		m.setKey()
+	case actWeChat:
+		m.showSide()
 	case actRun:
 		m.check(a.arg, "", a.argv)
 	case actLast:
@@ -671,6 +688,27 @@ func (m *meetMenu) check(title, head string, argv []string) {
 		m.render()
 		mac.Later(func() { mac.Alert(title, body) })
 	}()
+}
+
+// showSide opens the side window, a page of the listener this process
+// holds: in its floating panel, or in the browser on a Mac that gives the
+// panel no web view.
+func (m *meetMenu) showSide() {
+	if m.side == nil {
+		return
+	}
+	addr, err := m.listener()
+	if addr == "" {
+		if err == nil {
+			err = errors.New(l10n.T("the window is not ready yet: try again in a moment", "窗口还没准备好，稍后再试"))
+		}
+		m.note(err)
+		return
+	}
+	if url := keyedURL(addr, "/takes/side.html"); !m.side.Show(url) {
+		log.Printf("menu: no web view on this Mac: the side window opens in the browser")
+		mac.Open(url)
+	}
 }
 
 func (m *meetMenu) note(err error) {

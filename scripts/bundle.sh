@@ -12,7 +12,8 @@
 # plist's CFBundleLocalizations the <lang>.lproj/InfoPlist.strings beside it,
 # copied with NAME for @NAME@. The plist's own CFBundleDisplayName stays the
 # file name (MegaVoice): Finder shows the localized name only while the two
-# match, so an update that keeps MegaVoice.app still reads NAME. Unsigned;
+# match, so an update that keeps MegaVoice.app still reads NAME; it may be
+# Chinese (Mega Voice 微信版), not the plist's or shell's specials. Unsigned;
 # install-app.sh or sign-macos.sh signs.
 set -eu
 [ $# -ge 2 ] && [ $# -le 3 ] || { echo "usage: bundle.sh <binary> <Name.app> [Info.plist]" >&2; exit 2; }
@@ -30,7 +31,7 @@ if [ -n "${CHANNEL:-}" ]; then
   sed "/<key>CFBundleIdentifier<\/key>/{n;s|</string>|.$CHANNEL</string>|;}" "$plist" >"$app/Contents/Info.plist"
 fi
 if [ -n "${NAME:-}" ]; then
-  case $NAME in *[!A-Za-z0-9\ -]*) echo "bundle.sh: NAME '$NAME' is not [A-Za-z0-9 -]" >&2; exit 2 ;; esac
+  case $NAME in *[\<\>\&\"\'\|\\/]* | -* | '') echo "bundle.sh: NAME '$NAME' has one of < > & \" ' | \\ / or starts with -" >&2; exit 2 ;; esac
   NAME=$NAME perl -0pi -e 's|(<key>CFBundleName</key>\s*<string>)[^<]*|${1}$ENV{NAME}|' "$app/Contents/Info.plist"
 fi
 name=$(perl -0ne 'print $1 if m|<key>CFBundleName</key>\s*<string>([^<]*)|' "$app/Contents/Info.plist")

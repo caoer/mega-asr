@@ -50,7 +50,8 @@
 
 [asr]
 # engine = "funasr"          # funasr: Fun-ASR-Nano on this Mac; doubao: Doubao ASR 2.0 in the cloud (Volcengine
-#                            # Agent Plan), streamed as you speak, with funasr standing in when it fails.
+#                            # Agent Plan), streamed as you speak; openai: OpenAI's transcription model, the take
+#                            # sent when it ends. funasr stands in when a cloud engine fails.
 #                            # Each engine has its own [asr.<engine>] table
 
 [asr.funasr]
@@ -72,6 +73,14 @@
 # two_pass = true            # enable_nonstream: each closed sentence re-decoded by the nostream model (fixes English terms)
 # ddc = false                # enable_ddc: the server drops fillers and repeats
 # hotwords = true            # send hotwords.txt with each take (request.corpus.context)
+
+[asr.openai]
+# base_url = "https://api.openai.com"   # or a gateway's route for that API
+# model = "gpt-transcribe"   # the transcription model; the iPhone's OpenAI engine uses the same
+# language = "zh"            # the language spoken; "" lets the model tell
+# key_file = "~/.config/megavoice/openai.key"   # the file holding the key (the key never goes in this file)
+# key_var = ""               # the KEY=value line in key_file that holds it; "" when the file is the key alone
+# hotwords = true            # send hotwords.txt with each take, as the prompt
 
 [post]
 # join_words = []            # words that end a clause, not a sentence: a full stop the VAD put right
@@ -123,7 +132,7 @@
 # providers = {}             # one table per provider, in place of this line:
 #                            #   [refine.providers.anthropic]
 #                            #   kind = "anthropic"                        # anthropic: the Messages API; openai: chat completions
-#                            #   base_url = "https://api.anthropic.com"    # or a gateway's route for that API
+#                            #   base_url = "https://api.anthropic.com"    # https://api.openai.com for openai, or a gateway's route for that API
 #                            #   key_file = "~/.config/megavoice/anthropic.key"   # the file holding the key (the key never goes in this file)
 
 [refine.context]             # what travels with the dictation, as what was in front of you
@@ -244,6 +253,19 @@
 # url = ""                   # the relay, https://host only, e.g. "https://voice.0xtau.com"; no default
 # provision_key = ""         # file holding the relay's provision key: 64 hex characters, mode 0600
 # room_tag_key = ""          # file holding the relay's room-tag key: 64 hex characters, mode 0600
+
+# WeChat recognition: while on, the WeChat window in front is read on this
+# Mac about once a second (Screen Recording permission): whom the chat is
+# with, and the chat's lines, yours and the other party's, kept per chat in
+# ~/.local/share/megavoice/wechat/<chat>.jsonl and shown in the side window.
+# A take said into a WeChat chat records whom it was said to, read off the
+# window when the take starts. What is read from WeChat stays on this Mac:
+# it never goes to the model step, a speech engine, the network or the
+# logs.
+# The menu's switch applies at once; a change here at the next start.
+[wechat]
+# on = false                 # read the WeChat window in front
+# keep_partner = true        # keep the other party's lines in the records, as the context of yours; off, they are dropped before writing
 
 # megavoice on Linux — `megavoice mic serve` records [capture] on this host
 # and serves it to the Macs paired with it (`megavoice mic pair` prints the

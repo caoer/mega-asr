@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Mega Voice</title>
+    <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="side.css" />
+    <script src="lang.js"></script>
+    <script src="side.js" defer></script>
+  </head>
+  <body class="side">
+    <section id="chat" class="side-part" aria-labelledby="chat-title">
+      <h2 id="chat-title" class="side-head"></h2>
+      <p id="chat-note" class="side-note" hidden></p>
+      <ol id="lines" class="side-lines" tabindex="0" aria-label="聊天内容" data-en-aria-label="The chat"></ol>
+    </section>
+    <section id="said" class="side-part" aria-labelledby="said-title">
+      <h2 id="said-title" class="side-head" data-en="What I said">我说的话</h2>
+      <p id="said-note" class="side-note" hidden></p>
+      <ol id="takes" class="side-takes"></ol>
+    </section>
+    <p id="status" class="side-status" role="status" hidden></p>
+  </body>
+</html>

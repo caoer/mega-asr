@@ -60,3 +60,54 @@ func TestVoiced(t *testing.T) {
 		}
 	}
 }
+
+// An Opening's voice is a run and SpeechBlocks in all over the window's
+// floor: a cough (one 240 ms burst, as in the room of take
+// 20261220-070849) is none, nor is the room or digital silence; two
+// syllables are. It is done once SpeechWindow is fed, and keeps no more —
+// unless a voice is sounding at its end (SpeechTail): speech from 9.8 s is
+// heard out, a cough there is waited out and judged none, and chatter that
+// never ends is judged once SpeechGrace is over.
+func TestOpening(t *testing.T) {
+	const room = -55
+	window := int(SpeechWindow / BlockDuration)
+	tail, grace := int(SpeechTail/BlockDuration), int(SpeechGrace/BlockDuration)
+	var chatter []int16
+	for range (window + grace) / 10 {
+		chatter = slices.Concat(chatter, level(-40, 1), level(room, 9))
+	}
+	for _, c := range []struct {
+		name string
+		s    []int16
+		want bool
+	}{
+		{"room", level(room, window), false},
+		{"a cough", slices.Concat(level(room, 300), level(-40, 12), level(room, window-312)), false},
+		{"two syllables", slices.Concat(level(room, 300), level(-40, 8), level(room, 5), level(-40, 8), level(room, window-321)), true},
+		{"digital silence", level(-120, window), false},
+		{"a voice past the window", slices.Concat(level(room, window), level(-40, 50)), false},
+		{"speech from 9.8 s", slices.Concat(level(room, window-10), level(-40, 20)), true},
+		{"speech from 9.98 s", slices.Concat(level(room, window-1), level(-40, 20)), true},
+		{"a cough at the deadline", slices.Concat(level(room, window-6), level(-40, 12), level(room, tail)), false},
+		{"chatter past the grace", chatter, false},
+	} {
+		var o Opening
+		o.Add(c.s)
+		if !o.Done() {
+			t.Errorf("%s: not done after %v", c.name, SpeechWindow)
+		}
+		if got := o.Voiced(); got != c.want {
+			t.Errorf("%s: voiced %v, want %v", c.name, got, c.want)
+		}
+	}
+	var o Opening
+	o.Add(level(room, window-1))
+	if o.Done() {
+		t.Error("done a block short of the window")
+	}
+	o = Opening{}
+	o.Add(slices.Concat(level(room, window-6), level(-40, 12), level(room, tail-1)))
+	if o.Done() {
+		t.Error("done while a cough at the deadline is within SpeechTail")
+	}
+}

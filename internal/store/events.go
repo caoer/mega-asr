@@ -42,7 +42,9 @@ const atLayout = "2006-01-02T15:04:05.000Z07:00"
 //	              each change made), dropped (edits left out), usage (the
 //	              call's tokens); why http/refusal/parse/guard/key/error/cancelled
 //	              and err when the call gave no answer to use (hold
-//	              refine_failed follows, or hold cancelled): the model step
+//	              refine_failed follows, or hold cancelled), or why offline
+//	              when the network did not carry it (the take's text goes
+//	              out as recognised): the model step
 //	              ran; .txt keeps the text before it. context: the call's
 //	              <context> as sent. screen: the screen source (Screen).
 //	              A run again from the takes page adds via page, n (the
@@ -207,6 +209,16 @@ type Target struct {
 	BundleID  string `json:"bundle_id,omitempty"`
 	Title     string `json:"title,omitempty"`
 	Agent     string `json:"agent,omitempty"` // the agent herdr sees in the pane
+	Chat      *Chat  `json:"chat,omitempty"`  // the chat in front when the target was a chat app
+}
+
+// Chat is the chat a take was said into, as chat recognition read the
+// app's window: whom it is with (in WeChat the remark or nickname), or the
+// group's name.
+type Chat struct {
+	App   string `json:"app"` // the chat app's key: "wechat", "telegram", …
+	Name  string `json:"name"`
+	Group bool   `json:"group,omitempty"`
 }
 
 // IsAgent reports whether the target is an agent's: a herdr pane herdr sees
@@ -501,7 +513,7 @@ func (s Store) Recent(n int, since time.Time) ([]Record, error) {
 	var recs []Record
 	for _, p := range paths {
 		base := strings.TrimSuffix(p, eventsExt)
-		if named, ok := NameTime(filepath.Base(base)); ok && named.Before(since.Add(-24*time.Hour)) {
+		if named, ok := NameTime(filepath.Base(base)); ok && named.Before(since.Add(-NameSkew)) {
 			continue
 		}
 		evs, err := Read(base)
@@ -521,10 +533,21 @@ func (s Store) Recent(n int, since time.Time) ([]Record, error) {
 	return recs, nil
 }
 
-// Latest returns the records of the last n takes by name, newest first: a
-// name is its take's start, so this reads n records, not the store. A record
-// without a parseable line is skipped.
+// NameSkew bounds how far a take's name, read as the local time now, can lie
+// from when the take began: a name is the wall clock of the time zone the
+// Mac was in, and zones span UTC-12 to UTC+14.
+const NameSkew = 26 * time.Hour
+
+// Latest returns the records of the last n takes by start, newest first. A
+// name is its take's local start, so names are read newest first and the
+// reading stops once a name lies more than NameSkew before the n-th start
+// found: this reads about n records, not the store, and still finds the
+// takes recorded after the Mac's time zone moved west. A record without a
+// parseable line is skipped.
 func (s Store) Latest(n int) ([]Record, error) {
+	if n == 0 {
+		return nil, nil
+	}
 	paths, err := filepath.Glob(filepath.Join(s.Dir, "*"+eventsExt))
 	if err != nil {
 		return nil, err
@@ -539,13 +562,19 @@ func (s Store) Latest(n int) ([]Record, error) {
 	})
 	var recs []Record
 	for _, p := range paths {
-		if len(recs) == n {
-			break
-		}
 		base := strings.TrimSuffix(p, eventsExt)
+		if n > 0 && len(recs) >= n {
+			if named, ok := NameTime(filepath.Base(base)); ok && named.Add(NameSkew).Before(recs[n-1].Start()) {
+				break
+			}
+		}
 		if evs, err := Read(base); err == nil && len(evs) > 0 {
 			recs = append(recs, Record{Base: base, Events: evs})
+			sort.SliceStable(recs, func(i, j int) bool { return recs[i].Start().After(recs[j].Start()) })
 		}
+	}
+	if n > 0 && len(recs) > n {
+		recs = recs[:n]
 	}
 	return recs, nil
 }

@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"regexp"
 	"slices"
 	"sort"
@@ -136,7 +137,11 @@ const (
 	WhyRefusal   = "refusal"   // the model declined
 	WhyParse     = "parse"     // the answer is not the edit list or the text asked for
 	WhyGuard     = "guard"     // a change failed the mode's guard
-	WhyError     = "error"     // anything else: no route
+	WhyError     = "error"     // anything else
+	// WhyOffline is a call the network did not carry: no route, no name, a
+	// connection that failed or broke. A take's own step delivers its text
+	// as recognised then; the other reasons hold the take.
+	WhyOffline = "offline"
 )
 
 // Step is the model step as one take runs it.
@@ -163,6 +168,14 @@ type Result struct {
 	Wall    time.Duration
 }
 
+// unreachable reports an error of the network's, not the provider's: the
+// name did not resolve, or the connection failed or broke.
+func unreachable(err error) bool {
+	var op *net.OpError
+	var dns *net.DNSError
+	return errors.As(err, &op) || errors.As(err, &dns)
+}
+
 // Run makes the call for text and applies its answer. It waits for the
 // provider as long as ctx lets it.
 func (s Step) Run(ctx context.Context, text string) Result {
@@ -183,6 +196,8 @@ func (s Step) Run(ctx context.Context, text string) Result {
 			r.Why = WhyParse
 		case errors.As(err, &he):
 			r.Why = WhyHTTP
+		case unreachable(err):
+			r.Why = WhyOffline
 		default:
 			r.Why = WhyError
 		}

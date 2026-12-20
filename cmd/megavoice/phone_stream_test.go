@@ -95,15 +95,19 @@ func phonePair(t *testing.T, s *remote.Server, name string) *websocket.Conn {
 	if err != nil {
 		t.Fatal(err)
 	}
+	q, err := url.ParseQuery(u.Fragment) // PairURL carries its fields in the fragment
+	if err != nil {
+		t.Fatal(err)
+	}
 	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	c, _, err := websocket.Dial(ctx, "wss://127.0.0.1:"+u.Query().Get("port"), &websocket.DialOptions{HTTPClient: client})
+	c, _, err := websocket.Dial(ctx, "wss://127.0.0.1:"+q.Get("port"), &websocket.DialOptions{HTTPClient: client})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { c.CloseNow() })
-	phoneWriteJSON(t, c, map[string]any{"type": "pair", "secret": u.Query().Get("s"), "device": name})
+	phoneWriteJSON(t, c, map[string]any{"type": "pair", "secret": q.Get("s"), "device": name})
 	phoneRead(t, c, "paired", false)
 	phoneRead(t, c, "state", false)
 	return c

@@ -256,7 +256,7 @@ func (x *Index) refresh(force bool) error {
 		}
 	}
 	if changed {
-		x.order = slices.SortedFunc(maps.Keys(x.takes), order)
+		x.order = slices.SortedFunc(maps.Keys(x.takes), x.newer)
 	}
 	x.at = began
 	x.loadLabels()
@@ -289,8 +289,43 @@ func (x *Index) loadLabels() {
 	x.labels, x.labelSig, x.labelErr = m, sig, ""
 }
 
-// order sorts ids newest first: by stamp, then by the -N of a second take
-// in the same second.
+// relabel reads the label file now: a label just saved is in the next list,
+// though the directory was read within the second and is not read again.
+func (x *Index) relabel() {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.loadLabels()
+}
+
+// newer sorts ids newest first by when the take started, then by name. A
+// name is the local wall clock when the take began, so after the Mac's time
+// zone changes, names no longer sort by time: a take named in Beijing at
+// 17:55 began after none of the ones named in New York at 05:00-08:00 the
+// same day. An id with no time (a cursor that names no date) sorts by name.
+// x.mu is held.
+func (x *Index) newer(a, b string) int {
+	ta, tb := x.startOf(a), x.startOf(b)
+	if ta.IsZero() || tb.IsZero() {
+		return order(a, b)
+	}
+	if c := tb.Compare(ta); c != 0 {
+		return c
+	}
+	return order(a, b)
+}
+
+// startOf is when the take id began: its row's time, else its name's, else
+// zero; x.mu is held.
+func (x *Index) startOf(id string) time.Time {
+	if e, ok := x.takes[id]; ok {
+		return e.row.At
+	}
+	t, _ := store.NameTime(id)
+	return t
+}
+
+// order sorts ids newest first by name: by stamp, then by the -N of a second
+// take in the same second.
 func order(a, b string) int {
 	if c := cmp.Compare(b[:15], a[:15]); c != 0 {
 		return c
@@ -351,7 +386,7 @@ func (x *Index) List(q Query) (Page, error) {
 			pg.Days[i].Undelivered++
 		}
 		switch {
-		case q.Before != "" && takeID.MatchString(q.Before) && order(q.Before, id) >= 0:
+		case q.Before != "" && takeID.MatchString(q.Before) && x.newer(q.Before, id) >= 0:
 		case len(pg.Takes) == q.N:
 			pg.More = true
 		default:

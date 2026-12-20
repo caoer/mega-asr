@@ -1,0 +1,209 @@
+/* The side window: styles.css gives the tokens and fonts. Two stacked
+   parts, each scrolling on its own: the chat read from WeChat, then the
+   user's takes. */
+.side {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  overflow: hidden;
+}
+.side-part {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+}
+.side-part[hidden] {
+  display: none;
+}
+#chat {
+  flex-grow: 4;
+  border-bottom: 1px solid var(--rule-strong);
+}
+#chat.side-idle {
+  flex: 0 0 auto;
+}
+#said {
+  flex-grow: 6;
+}
+.side-head {
+  padding: 10px 14px 6px;
+  font-size: var(--fs-13);
+  font-weight: 650;
+  color: var(--ink-2);
+}
+.side-note {
+  padding: 0 14px 12px;
+  font-size: var(--fs-13);
+  color: var(--ash);
+}
+.side-lines,
+.side-takes {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin: 0;
+  padding: 0 14px 10px;
+  list-style: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.side-lines:focus-visible {
+  outline: 2px solid var(--cobalt);
+  outline-offset: -2px;
+}
+
+.side-line {
+  display: grid;
+  grid-template-columns: 4.5em 1fr;
+  column-gap: 8px;
+  padding: 3px 0;
+  font-size: var(--fs-13);
+  line-height: 1.45;
+}
+.side-who {
+  overflow: hidden;
+  color: var(--ash);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.side-me .side-who {
+  color: var(--cobalt);
+  font-weight: 600;
+}
+.side-said {
+  min-width: 0;
+  white-space: pre-wrap;
+}
+
+.side-take {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  column-gap: 8px;
+  align-items: end;
+  padding: 9px 0 10px;
+  border-top: 1px solid var(--rule);
+}
+.side-take:first-child {
+  border-top: 0;
+}
+.side-meta,
+.side-learned,
+.side-area,
+.side-err,
+.side-actions {
+  grid-column: 1 / -1;
+}
+.side-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  min-width: 0;
+  font-size: var(--fs-12);
+  color: var(--ash);
+}
+.side-time {
+  font-family: var(--f-mono);
+  font-variant-numeric: tabular-nums;
+}
+.side-where {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.side-fixed {
+  color: var(--jade);
+  font-weight: 600;
+}
+.side-state {
+  color: var(--ochre);
+}
+.side-text {
+  min-width: 0;
+  margin-top: 3px;
+  white-space: pre-wrap;
+}
+.side-quiet {
+  color: var(--ash);
+}
+.side-learned {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 6px;
+  min-width: 0;
+  margin-top: 6px;
+  font-size: var(--fs-12);
+  color: var(--ash);
+}
+.side-tag {
+  min-width: 0;
+  padding: 0 5px;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--r-sm);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.side button {
+  min-height: 28px;
+  padding: 3px 10px;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--r-md);
+  background: var(--slip);
+  color: var(--ink);
+  font: inherit;
+  font-size: var(--fs-13);
+  cursor: pointer;
+}
+.side button:focus-visible,
+.side-area:focus-visible {
+  outline: 2px solid var(--cobalt);
+  outline-offset: 1px;
+}
+.side button:disabled {
+  color: var(--ash);
+  cursor: default;
+}
+@media (hover: hover) {
+  .side button:not(:disabled):hover {
+    background: var(--sunk);
+  }
+}
+.side-area {
+  display: block;
+  width: 100%;
+  margin-top: 2px;
+  padding: 7px 9px;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--r-md);
+  background: var(--slip);
+  color: var(--ink);
+  font: inherit;
+  line-height: 1.5;
+  resize: vertical;
+}
+.side-err {
+  margin-top: 6px;
+  font-size: var(--fs-13);
+  color: var(--cinnabar);
+}
+.side-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+.side-hint {
+  font-size: var(--fs-12);
+  color: var(--ash);
+}
+.side-status {
+  padding: 8px 14px;
+  border-top: 1px solid var(--rule-strong);
+  background: var(--ochre-wash);
+  font-size: var(--fs-13);
+  color: var(--ink);
+}

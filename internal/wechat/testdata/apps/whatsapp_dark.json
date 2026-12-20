@@ -1,0 +1,266 @@
+{
+ "width": 2200,
+ "height": 1360,
+ "scale": 2,
+ "app": {
+  "bundle": "net.whatsapp.WhatsApp",
+  "name": "WhatsApp"
+ },
+ "lines": [
+  {
+   "text": "Chats",
+   "box": [
+    154,
+    46,
+    259,
+    80
+   ],
+   "role": "list-head"
+  },
+  {
+   "text": "Search or start a new chat",
+   "box": [
+    220,
+    128,
+    532,
+    149
+   ],
+   "role": "search"
+  },
+  {
+   "text": "林晓 Design",
+   "box": [
+    246,
+    222,
+    397,
+    254
+   ],
+   "role": "list"
+  },
+  {
+   "text": "好，周五前给你",
+   "box": [
+    246,
+    265,
+    414,
+    290
+   ],
+   "role": "list"
+  },
+  {
+   "text": "10:21",
+   "box": [
+    744,
+    228,
+    799,
+    244
+   ],
+   "role": "list"
+  },
+  {
+   "text": "周老师",
+   "box": [
+    246,
+    346,
+    330,
+    374
+   ],
+   "role": "list"
+  },
+  {
+   "text": "收到",
+   "box": [
+    246,
+    389,
+    294,
+    413
+   ],
+   "role": "list"
+  },
+  {
+   "text": "09:40",
+   "box": [
+    744,
+    352,
+    799,
+    368
+   ],
+   "role": "list"
+  },
+  {
+   "text": "同城供应商群",
+   "box": [
+    246,
+    470,
+    414,
+    498
+   ],
+   "role": "list"
+  },
+  {
+   "text": "老吴：明早到货",
+   "box": [
+    246,
+    513,
+    414,
+    537
+   ],
+   "role": "list"
+  },
+  {
+   "text": "昨天",
+   "box": [
+    744,
+    473,
+    788,
+    495
+   ],
+   "role": "list"
+  },
+  {
+   "text": "Maria Chen",
+   "box": [
+    246,
+    597,
+    393,
+    619
+   ],
+   "role": "list"
+  },
+  {
+   "text": "See you then",
+   "box": [
+    246,
+    639,
+    391,
+    664
+   ],
+   "role": "list"
+  },
+  {
+   "text": "周二",
+   "box": [
+    744,
+    598,
+    788,
+    619
+   ],
+   "role": "list"
+  },
+  {
+   "text": "王经理",
+   "box": [
+    246,
+    718,
+    330,
+    745
+   ],
+   "role": "list"
+  },
+  {
+   "text": "合同我看一下",
+   "box": [
+    246,
+    761,
+    390,
+    785
+   ],
+   "role": "list"
+  },
+  {
+   "text": "周一",
+   "box": [
+    744,
+    722,
+    788,
+    743
+   ],
+   "role": "list"
+  },
+  {
+   "text": "陈姐",
+   "box": [
+    246,
+    842,
+    302,
+    870
+   ],
+   "role": "list"
+  },
+  {
+   "text": "谢谢",
+   "box": [
+    246,
+    885,
+    294,
+    909
+   ],
+   "role": "list"
+  },
+  {
+   "text": "12/01",
+   "box": [
+    744,
+    846,
+    801,
+    868
+   ],
+   "role": "list"
+  },
+  {
+   "text": "Maria Chen",
+   "box": [
+    984,
+    33,
+    1152,
+    58
+   ],
+   "role": "title"
+  },
+  {
+   "text": "click here for contact info",
+   "box": [
+    984,
+    76,
+    1265,
+    96
+   ],
+   "role": "presence"
+  },
+  {
+   "text": "Can we move it to Friday?",
+   "box": [
+    986,
+    187,
+    1318,
+    216
+   ],
+   "role": "message"
+  },
+  {
+   "text": "Friday works",
+   "box": [
+    1962,
+    290,
+    2128,
+    320
+   ],
+   "role": "message"
+  },
+  {
+   "text": "Type a message",
+   "box": [
+    960,
+    1292,
+    1166,
+    1320
+   ],
+   "role": "draft"
+  }
+ ],
+ "expect": {
+  "title": "Maria Chen",
+  "group": false,
+  "count": 0
+ }
+}

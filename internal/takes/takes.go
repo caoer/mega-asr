@@ -13,21 +13,25 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"math"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/caoer/mega-asr/internal/audio"
 	"github.com/caoer/mega-asr/internal/compare"
 	"github.com/caoer/mega-asr/internal/l10n"
+	"github.com/caoer/mega-asr/internal/learn"
 	"github.com/caoer/mega-asr/internal/session"
 	"github.com/caoer/mega-asr/internal/store"
 )
 
-//go:embed page/index.html page/app.js page/styles.css page/pair.html page/pair.js page/pair.css page/fonts/*.woff2
+//go:embed page/index.html page/app.js page/styles.css page/pair.html page/pair.js page/pair.css page/side.html page/side.js page/side.css page/fonts/*.woff2
 var page embed.FS
 
 // Engine is an engine a take can be re-transcribed with.
@@ -65,9 +69,18 @@ type Handler struct {
 	// modes lists none.
 	Step  func(mode string) (*session.RefineStep, error) // the step in mode, one call
 	Modes func() Modes                                   // read at each request
+	// The chat the side window shows; serve sets it where WeChat
+	// recognition runs. Unset, the side window shows the takes alone.
+	Chat func() *SideChat
+	// Learn reads the labels for the words they put right and writes them
+	// as vocabulary (app.Config.Learn); serve sets it, and a label saved
+	// runs it. Unset, nothing is learned.
+	Learn func() ([]learn.Pair, error)
 
-	index *Index
-	mux   *http.ServeMux
+	index   *Index
+	mux     *http.ServeMux
+	learnMu sync.Mutex
+	learned atomic.Pointer[map[string][]learn.Pair] // what each take's label taught
 }
 
 // New is the Takes page over the takes in dir and their labels; it starts
@@ -77,6 +90,30 @@ func New(dir string, labels *compare.Labels, engines func() []Engine) *Handler {
 	h.routes()
 	go h.index.refresh(true)
 	return h
+}
+
+// Relearn runs Learn and keeps what each take's label taught, for the side
+// window. The log gets counts, never words.
+func (h *Handler) Relearn() {
+	if h.Learn == nil {
+		return
+	}
+	h.learnMu.Lock()
+	defer h.learnMu.Unlock()
+	pairs, err := h.Learn()
+	if err != nil {
+		log.Printf("takes: learning from the labels: %v", err)
+		return
+	}
+	by := learn.ByTake(pairs)
+	h.learned.Store(&by)
+	fixed := 0
+	for _, p := range pairs {
+		if p.Fixed {
+			fixed++
+		}
+	}
+	log.Printf("takes: the labels of %d takes teach %d rechecks and %d corrections", len(by), len(pairs)-fixed, fixed)
 }
 
 func (h *Handler) routes() {
@@ -94,6 +131,7 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("GET /takes/screen/{file}", h.screen)
 	h.mux.HandleFunc("GET /takes/api/targets", h.targets)
 	h.mux.HandleFunc("GET /takes/api/modes", h.modes)
+	h.mux.HandleFunc("GET /takes/api/side", h.side)
 	for path, f := range map[string]http.HandlerFunc{"/takes/api/seen": h.seen, "/takes/api/dismiss": h.dismiss, "/takes/api/resend": h.resend, "/takes/api/retranscribe": h.retranscribe, "/takes/api/label": h.label,
 		"/takes/api/rerefine": h.rerefine, "/takes/api/send": h.send} {
 		h.mux.HandleFunc("POST "+path, f)

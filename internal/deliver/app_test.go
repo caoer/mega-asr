@@ -14,6 +14,7 @@ import (
 	"errors"
 	"github.com/caoer/mega-asr/internal/mac"
 	"github.com/caoer/mega-asr/internal/session"
+	"github.com/caoer/mega-asr/internal/store"
 )
 
 // A resend to the clipboard copies the text and presses nothing: no focus
@@ -208,5 +209,56 @@ func TestPaneBothCopyClipboard(t *testing.T) {
 	}
 	if !slices.Equal(copied, []string{fixed}) {
 		t.Errorf("the clipboard got %q, want the take's text alone", copied)
+	}
+}
+
+// A window of megavoice's own gives the keyboard back before a take's text
+// is pasted into an app; the clipboard, which presses no key, asks nothing.
+func TestYieldBeforeThePaste(t *testing.T) {
+	var calls []string
+	copyText = func(string) error { return nil }
+	pasteInto = func(mac.App, string, time.Duration, time.Duration) (*mac.PasteReceipt, error) {
+		calls = append(calls, "paste")
+		return nil, nil
+	}
+	t.Cleanup(func() { copyText, pasteInto = mac.CopyText, mac.PasteInto })
+	d := Deliverer{Yield: func() { calls = append(calls, "yield") }}
+	if err := d.Deliver(&Target{App: mac.App{PID: 4242, Name: "Fake composer"}}, "invented text"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Deliver(&Target{Clipboard: true}, "invented text"); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(calls, ","); got != "yield,paste" {
+		t.Fatalf("calls %s, want the yield then the paste, once", got)
+	}
+}
+
+// An app target asks whom the chat in front is with once, at its first
+// record, by the app's pid, bundle id and name; every later record of the
+// take gives that chat. A pane and the clipboard ask nothing.
+func TestTargetAsksItsChatOnce(t *testing.T) {
+	var asked []string
+	ChatOf = func(pid int32, bundle, name string) *store.Chat {
+		asked = append(asked, fmt.Sprintf("%d %s %s", pid, bundle, name))
+		return &store.Chat{App: "telegram", Name: fmt.Sprintf("chat %d", len(asked))}
+	}
+	t.Cleanup(func() { ChatOf = nil })
+	to := &Target{App: mac.App{PID: 42, BundleID: "ru.keepcoder.Telegram", Name: "Telegram"}}
+	for range 3 {
+		if r := to.Record(); r.Chat == nil || r.Chat.Name != "chat 1" || r.Chat.App != "telegram" {
+			t.Fatalf("record %+v", r.Chat)
+		}
+	}
+	if got := strings.Join(asked, ","); got != "42 ru.keepcoder.Telegram Telegram" {
+		t.Fatalf("asked %q", got)
+	}
+	for _, other := range []*Target{{Pane: "w1:p1"}, {Clipboard: true}} {
+		if r := other.Record(); r.Chat != nil {
+			t.Fatalf("%+v recorded a chat", other)
+		}
+	}
+	if len(asked) != 1 {
+		t.Fatalf("a pane or the clipboard asked: %q", asked)
 	}
 }

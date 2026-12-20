@@ -92,6 +92,12 @@ func (s *server) startReleases() {
 	}
 	exe, _ := os.Executable()
 	log.Printf("serve: channel %s %s, feed %s", app.Channel, app.Version, app.FeedURL)
+	if app.FeedURL == "" {
+		// a test channel has no release page: nothing to update from, and
+		// the models come from their public pins
+		go s.firstRun(exe, nil)
+		return
+	}
 	r, err := newReleases(releaseConfig(), bundleOf(exe), releaseUI{
 		ask:    askUpdate,
 		flash:  s.ctrl.UI.Flash,
@@ -105,7 +111,7 @@ func (s *server) startReleases() {
 		return
 	}
 	s.releases = r
-	go s.firstRun(exe)
+	go s.firstRun(exe, r.u)
 	go r.run(context.Background(), update.Interval)
 }
 
@@ -133,17 +139,21 @@ func askUpdate(rel *update.Release) int {
 	return <-ch
 }
 
-// firstRun points the engine root at the bundle's CLI, offers the login
-// item once, and downloads the models the root lacks, retrying until they
-// are in; the menu shows the progress.
-func (s *server) firstRun(exe string) {
+// firstRun points the engine root at the bundle's CLI and downloads the
+// models the root lacks, retrying until they are in; the menu shows the
+// progress. With a release page it offers the login item once and the
+// models come from the page; with none (page nil) they come from
+// pinnedModels.
+func (s *server) firstRun(exe string, page fetcher) {
 	root := s.cfg.ASR.FunASR.Root
 	if cli := app.BundleCLI(exe); cli != "" {
 		if err := app.LinkCLI(root, cli); err != nil {
 			log.Printf("firstrun: %v", err)
 		}
 	}
-	s.offerLoginItem()
+	if page != nil {
+		s.offerLoginItem()
+	}
 	missing := app.MissingModels(root)
 	if len(missing) == 0 {
 		return
@@ -151,12 +161,18 @@ func (s *server) firstRun(exe string) {
 	log.Printf("firstrun: downloading %s into %s", strings.Join(missing, ", "), root)
 	for wait := time.Minute; ; wait = min(2*wait, 30*time.Minute) {
 		last := -1
-		err := fetchModels(context.Background(), s.releases.u, root, missing, func(done, total int64) {
+		progress := func(done, total int64) {
 			if pct := int(done * 100 / max(total, 1)); pct != last {
 				last = pct
 				s.setReleaseLine(l10n.F("正在下载语音模型 %d%%", "Downloading the speech models %d%%", pct))
 			}
-		})
+		}
+		var err error
+		if page != nil {
+			err = fetchModels(context.Background(), page, root, missing, progress)
+		} else {
+			err = fetchFiles(context.Background(), direct{}, root, missing, pinnedModels, progress)
+		}
 		if err == nil {
 			break
 		}

@@ -93,47 +93,55 @@ func listTakes(dir string, a takesArgs) ([]takeRow, error) {
 	if a.N <= 0 {
 		a.N = 20
 	}
-	names, err := takeNames(dir)
-	if err != nil {
-		return nil, err
-	}
-	rows := []takeRow{}
-	for _, name := range names {
-		r := takeRowOf(filepath.Join(dir, name))
-		if a.Undelivered && r.State != "undelivered" {
-			continue
-		}
-		rows = append(rows, r)
-		if len(rows) == a.N {
-			break
-		}
-	}
-	return rows, nil
+	return newestTakes(dir, a.N, time.Time{}, func(r takeRow) bool { return !a.Undelivered || r.State == "undelivered" })
 }
 
 // newestUndelivered is the take a resend without an id means at now: the
 // newest undelivered take that started within the day before and that the
 // user did not dismiss.
 func newestUndelivered(dir string, now time.Time) (string, error) {
-	names, err := takeNames(dir)
+	rows, err := newestTakes(dir, 1, now.Add(-24*time.Hour), func(r takeRow) bool {
+		if r.State != "undelivered" || r.Why == "delivery_cut" || r.Dism {
+			return false
+		}
+		in, _ := store.LoadInput(filepath.Join(dir, r.ID))
+		return in.Source != "phone"
+	})
 	if err != nil {
 		return "", err
 	}
-	since := now.Add(-24 * time.Hour)
+	if len(rows) == 0 {
+		return "", errors.New("no undelivered take in the last 24 h; name one (megavoice takes)")
+	}
+	return rows[0].ID, nil
+}
+
+// newestTakes is the takes keep accepts that started at or after since (any
+// time when zero), newest start first, at most n. A name is its take's local
+// start, so names are read newest first and the reading stops once a name
+// lies more than store.NameSkew before since or before the n-th start found:
+// a take recorded after the Mac's time zone moved west is still found.
+func newestTakes(dir string, n int, since time.Time, keep func(takeRow) bool) ([]takeRow, error) {
+	names, err := takeNames(dir)
+	if err != nil {
+		return nil, err
+	}
+	rows := []takeRow{}
 	for _, name := range names {
-		r := takeRowOf(filepath.Join(dir, name))
-		if r.At.Before(since) {
-			break
+		if t, ok := store.NameTime(name); ok {
+			late := t.Add(store.NameSkew)
+			if !since.IsZero() && late.Before(since) || len(rows) >= n && late.Before(rows[n-1].At) {
+				break
+			}
 		}
-		in, _ := store.LoadInput(filepath.Join(dir, name))
-		if in.Source == "phone" {
+		r := takeRowOf(filepath.Join(dir, name))
+		if r.At.Before(since) || !keep(r) {
 			continue
 		}
-		if r.State == "undelivered" && r.Why != "delivery_cut" && !r.Dism {
-			return name, nil
-		}
+		rows = append(rows, r)
+		slices.SortStableFunc(rows, func(a, b takeRow) int { return b.At.Compare(a.At) })
 	}
-	return "", errors.New("no undelivered take in the last 24 h; name one (megavoice takes)")
+	return rows[:min(n, len(rows))], nil
 }
 
 const takesUsage = `usage: megavoice takes [-n N] [--undelivered] [--json]

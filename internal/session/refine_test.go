@@ -178,6 +178,28 @@ func TestRefineOffIsThePathWithoutIt(t *testing.T) {
 	}
 }
 
+// A call the network did not carry delivers the take as recognised: nothing
+// is held, the record keeps the refine line with why offline before the
+// delivery, and the overlay says the text went out as recognised.
+func TestRefineOfflineDeliversAsRecognised(t *testing.T) {
+	r := newRig(t, &fakeSource{n: audio.Rate}, "用海库跑一下 派森")
+	offline := &store.Event{Ev: "refine", Model: "m", LatencyMS: 40, Why: refine.WhyOffline, Err: "dial tcp: no route to host"}
+	r.c.Refine = step(func(_ context.Context, in RefineInput) (string, *store.Event) { return in.Text, offline })
+	r.c.Toggle()
+	r.c.Toggle()
+	r.wait(t)
+	base := r.dir + "/20200417-104200"
+	line, deliver := refineLines(t, base)
+	txt, _ := os.ReadFile(base + ".txt")
+	if got := r.del.got(); got != "telegram|用海库跑一下 Python" || deliver == nil || line == nil || line.Why != refine.WhyOffline ||
+		state(base) != "pasted/" || string(txt) != "用海库跑一下 Python\n" || !strings.HasSuffix(lineNames(t, base), "refine,deliver") {
+		t.Fatalf("delivered %q, refine %+v, deliver %+v, state %s, txt %q, record %s", got, line, deliver, state(base), txt, lineNames(t, base))
+	}
+	if flash := "flash:" + MsgRefineOffline(); !strings.Contains(r.ui.String(), flash) {
+		t.Fatalf("ui %s, want %s", r.ui, flash)
+	}
+}
+
 // A call that gives no answer to use holds the take: nothing is delivered,
 // the record keeps the refine line with why and the hold, the take's audio
 // and its text as recognised stay in the store, and the overlay alerts with

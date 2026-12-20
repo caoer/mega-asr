@@ -385,6 +385,11 @@ type take struct {
 	// ctx is a re-transcription's: once it is done, the take's chunks fail
 	// with its error. nil for any other take.
 	ctx context.Context
+	// unpressed: no press at the Mac started it — a phone, its keyboard or a
+	// watch did (StartFrom). It is cancelled, WhyNoSpeech, when its first
+	// audio.SpeechWindow holds no voice (audio.Opening). A take a phone
+	// streams (StartStream) is the phone's to judge.
+	unpressed bool
 	// first is when the main track's first block arrived, zero until then;
 	// the backup is lined up by it. Written and read by record's goroutine.
 	first time.Time
@@ -513,7 +518,7 @@ func (c *Controller) toggleAt(trigger string, at time.Time, capture func() Targe
 		}
 	}
 	if c.rec == nil {
-		_ = c.startWithLocked(trigger, at, nil, nil, capture) // the overlay shows why it did not start
+		_ = c.startWithLocked(trigger, at, nil, nil, capture, false) // the overlay shows why it did not start
 		return
 	}
 	via := ""
@@ -589,7 +594,7 @@ func (c *Controller) StartFrom(trigger string) (string, error) {
 	if c.rec != nil {
 		return "", ErrRecording
 	}
-	if err := c.startLocked(trigger, time.Now()); err != nil {
+	if err := c.startWithLocked(trigger, time.Now(), nil, nil, nil, true); err != nil {
 		return "", err
 	}
 	return filepath.Base(c.rec.base), nil
@@ -606,7 +611,7 @@ func (c *Controller) StartStream(src audio.Source, sink Deliverer, trigger strin
 	if c.rec != nil {
 		return "", ErrRecording
 	}
-	if err := c.startWithLocked(trigger, time.Now(), src, sink, nil); err != nil {
+	if err := c.startWithLocked(trigger, time.Now(), src, sink, nil, false); err != nil {
 		return "", err
 	}
 	return filepath.Base(c.rec.base), nil
@@ -778,14 +783,30 @@ func (c *Controller) CancelFrom(via, id string) bool {
 	if !c.endableLocked(via, id, true) {
 		return c.cancelWaitingLocked(via, id)
 	}
+	c.cancelLocked(via, "")
+	return true
+}
+
+// WhyNoSpeech is the why of the stop line of a take cancelled because it
+// started without a press and held no voice in its first audio.SpeechWindow.
+const WhyNoSpeech = "no_speech"
+
+// MsgNoSpeech is the overlay's flash as such a take is cancelled.
+func MsgNoSpeech() string {
+	return l10n.F("%.0f 秒没听到说话，已取消录音", "No speech in %.0f s: recording cancelled", audio.SpeechWindow.Seconds())
+}
+
+// cancelLocked cancels the recording take: its stop line is a cancel from
+// via, with why when the take ended on its own (WhyNoSpeech).
+func (c *Controller) cancelLocked(via, why string) {
 	r := c.rec
 	c.rec = nil
 	if r.sink == nil {
 		c.cancelled = true
 	}
 	r.cancelled = true
-	r.kind, r.via = "cancel", via
-	r.stopLine.Store(&store.Event{Ev: "stop", Kind: "cancel", Via: via})
+	r.kind, r.via, r.why = "cancel", via, why
+	r.stopLine.Store(&store.Event{Ev: "stop", Kind: "cancel", Why: why, Via: via})
 	r.stopAt = time.Now()
 	c.prevStop = r.stopAt
 	if r.auto != nil {
@@ -794,9 +815,12 @@ func (c *Controller) CancelFrom(via, id string) bool {
 	c.finished = append(c.finished, r)
 	go r.src.Stop()
 	r.backup.stop()
-	log.Printf("session: cancelled %s%s", filepath.Base(r.base), fromVia(via))
+	if why != "" {
+		log.Printf("session: cancelled %s: %s", filepath.Base(r.base), why)
+	} else {
+		log.Printf("session: cancelled %s%s", filepath.Base(r.base), fromVia(via))
+	}
 	c.updateLocked()
-	return true
 }
 
 // waitingLocked is the newest take waiting on the model step that a cancel
@@ -1059,11 +1083,9 @@ func (c *Controller) releaseLater(p *pending) {
 // starts the stream and opens the take's WAV; the start line is written once
 // the target is known (logStart). tapAt is the key event's time. It returns
 // why no take started, which the overlay has shown.
-func (c *Controller) startLocked(trigger string, tapAt time.Time) error {
-	return c.startWithLocked(trigger, tapAt, nil, nil, nil)
-}
-
-func (c *Controller) startWithLocked(trigger string, tapAt time.Time, src audio.Source, sink Deliverer, captureTarget func() Target) error {
+// startWithLocked starts a take. unpressed marks a take no press at the Mac
+// started (take.unpressed).
+func (c *Controller) startWithLocked(trigger string, tapAt time.Time, src audio.Source, sink Deliverer, captureTarget func() Target, unpressed bool) error {
 	if msg := c.closing.Load(); msg != nil {
 		log.Printf("session: start refused: %s", *msg)
 		c.UI.Flash(*msg)
@@ -1108,21 +1130,22 @@ func (c *Controller) startWithLocked(trigger string, tapAt time.Time, src audio.
 		}
 	}
 	r := &take{
-		target:  target,
-		sink:    sink,
-		tapAt:   tapAt,
-		logged:  make(chan struct{}),
-		src:     src,
-		levels:  audio.NewLevels(200, audio.FloorBlocks),
-		file:    file,
-		chunker: c.newChunker(),
-		base:    file.Base(),
-		dir:     filepath.Join(c.chunkDir(), filepath.Base(file.Base())),
-		turn:    c.last,
-		next:    make(chan struct{}),
-		warming: bt,
-		device:  device,
-		recAt:   time.Now(),
+		target:    target,
+		sink:      sink,
+		tapAt:     tapAt,
+		logged:    make(chan struct{}),
+		src:       src,
+		levels:    audio.NewLevels(200, audio.FloorBlocks),
+		file:      file,
+		chunker:   c.newChunker(),
+		base:      file.Base(),
+		dir:       filepath.Join(c.chunkDir(), filepath.Base(file.Base())),
+		turn:      c.last,
+		next:      make(chan struct{}),
+		warming:   bt,
+		device:    device,
+		recAt:     time.Now(),
+		unpressed: unpressed,
 	}
 	if c.Stream != nil {
 		r.stream = c.Stream.Open()
@@ -1338,6 +1361,8 @@ func (c *Controller) record(r *take, ch <-chan []int16) int {
 	var dead []span           // where the main track delivered nothing, for the backup
 	noSignal := false         // View.NoSignal
 	var hearing audio.Hearing // whether the main track was heard
+	var opening audio.Opening // an unpressed take's first SpeechWindow
+	judged := !r.unpressed
 	c.mu.Lock()
 	warming := r.warming
 	c.mu.Unlock()
@@ -1380,6 +1405,17 @@ func (c *Controller) record(r *take, ch <-chan []int16) int {
 			r.noSignal = on
 			c.updateLocked()
 			c.mu.Unlock()
+		}
+		if !judged {
+			opening.Add(s)
+			// A main track that went dead is no judge: the backup may hold the voice.
+			if judged = opening.Done() || noSignal || len(dead) > 0; judged && !noSignal && len(dead) == 0 && !opening.Voiced() {
+				c.mu.Lock()
+				if c.rec == r {
+					c.cancelLocked("", WhyNoSpeech)
+				}
+				c.mu.Unlock()
+			}
 		}
 		if werr == nil {
 			if werr = r.file.Write(s); werr == nil && total == 0 {
@@ -1515,9 +1551,12 @@ func (c *Controller) finish(r *take, total int) {
 	}
 	if cancelled {
 		c.Record(r.base, store.Event{Ev: "hold", Why: "cancelled"})
-		if r.sink != nil {
+		switch {
+		case r.sink != nil:
 			c.UI.Flash(l10n.T("iPhone 录音已取消 · 已存入历史", "iPhone recording cancelled · saved in Recordings"))
-		} else {
+		case why == WhyNoSpeech:
+			c.UI.Flash(MsgNoSpeech())
+		default:
 			c.UI.Flash(c.cancelledMsg(samplesDuration(total)))
 		}
 	}
@@ -1640,6 +1679,10 @@ func (c *Controller) finish(r *take, total int) {
 				} else {
 					c.UI.Flash(c.cancelledMsg(samplesDuration(total)))
 				}
+			case ev != nil && ev.Why == refine.WhyOffline:
+				// The network did not carry the call: the take goes out as
+				// recognised, and the overlay says so once it is out.
+				note = MsgRefineOffline()
 			case ev != nil && ev.Why != "":
 				unusable = ev
 			default:
@@ -1846,12 +1889,20 @@ func (c *Controller) refineAside(r *take, step *RefineStep, in RefineInput) {
 	}()
 }
 
+// MsgRefineOffline is the flash of a take that went out as recognised
+// because the network did not carry the model step's call.
+func MsgRefineOffline() string {
+	return l10n.T("没连上模型 · 已按识别原文发出", "Model unreachable · sent as recognised")
+}
+
 // refineFailedMsg is the alert of a take held because the model step's call
 // (its refine line ev) gave no answer to use: what went wrong, and that the
 // take was not delivered.
 func (c *Controller) refineFailedMsg(ev *store.Event) string {
 	why := l10n.T("调用失败", "the call failed")
 	switch ev.Why {
+	case refine.WhyOffline:
+		why = l10n.T("没连上模型", "the model could not be reached")
 	case "key":
 		why = l10n.T("读不到密钥", "the key cannot be read")
 	case refine.WhyHTTP:

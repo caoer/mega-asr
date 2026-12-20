@@ -18,6 +18,7 @@ import (
 	"github.com/caoer/mega-asr/internal/audio"
 	"github.com/caoer/mega-asr/internal/compare"
 	"github.com/caoer/mega-asr/internal/l10n"
+	"github.com/caoer/mega-asr/internal/learn"
 	"github.com/caoer/mega-asr/internal/names"
 	"github.com/caoer/mega-asr/internal/post"
 	"github.com/caoer/mega-asr/internal/refine"
@@ -292,7 +293,7 @@ func (s *RefineStage) Warm() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), warmLimit)
 	defer cancel()
-	if err := (refine.Anthropic{BaseURL: r.Providers[r.Provider].BaseURL}).Warm(ctx); err != nil {
+	if err := r.Providers[r.Provider].Provider("").(interface{ Warm(context.Context) error }).Warm(ctx); err != nil {
 		log.Printf("refine: opening the connection: %v", err)
 	}
 }
@@ -335,7 +336,7 @@ func (r RefineConfig) RunTake(ctx context.Context, in session.RefineInput) (stri
 	}
 	reach := r.GlossaryReach()
 	g := GlossaryIn(reach, text)
-	step := refine.Step{Provider: refine.Anthropic{BaseURL: p.BaseURL, Key: key}, Mode: r.Mode, Model: r.Model, Effort: r.Effort,
+	step := refine.Step{Provider: p.Provider(key), Mode: r.Mode, Model: r.Model, Effort: r.Effort,
 		System: append([]string{prompt}, g.Blocks()...), PerTake: g.PerTake(reach), Names: r.namesIn(text)}
 	sc := in.Screen
 	if sc != nil {
@@ -444,11 +445,25 @@ func (c Config) Doubao() *asr.Doubao {
 	return a
 }
 
-// Streamer is the streaming primary for a controller: Doubao when it is
-// asr.engine, else nil (the chunk ASR is the primary).
+// OpenAI is the OpenAI transcription client; its key is read from key_file
+// at each take.
+func (c Config) OpenAI() *asr.OpenAI {
+	o := c.ASR.OpenAI
+	a := &asr.OpenAI{BaseURL: o.BaseURL, Model: o.Model, Language: o.Language, Key: o.Key}
+	if o.Hotwords {
+		a.Hotwords = func() []string { return asr.ReadHotwords(HotwordsFiles()...) }
+	}
+	return a
+}
+
+// Streamer is the streaming primary for a controller: Doubao or OpenAI when
+// it is asr.engine, else nil (the chunk ASR is the primary).
 func (c Config) Streamer() asr.Streamer {
-	if c.ASR.Engine == "doubao" {
+	switch c.ASR.Engine {
+	case "doubao":
 		return c.Doubao()
+	case "openai":
+		return c.OpenAI()
 	}
 	return nil
 }
@@ -479,6 +494,7 @@ func (c Config) CompareEngines(local asr.Transcriber) map[string]compare.Engine 
 	return map[string]compare.Engine{
 		"funasr": {Name: "funasr", File: func(ctx context.Context, wav string) (string, error) { return c.TranscribeFile(ctx, local, wav) }},
 		"doubao": {Name: "doubao", Stream: c.Doubao()},
+		"openai": {Name: "openai", Stream: c.OpenAI()},
 	}
 }
 
@@ -492,6 +508,8 @@ func (c Config) Retranscribers() []session.Engine {
 		{Name: "funasr", Model: filepath.Base(asr.LLMPath(f.Root, f.LLM)), Named: true},
 		{Name: "doubao", Model: c.ASR.Doubao.ResourceID, Cloud: true, Named: c.Uses("doubao"),
 			File: func(ctx context.Context, wav string) (string, error) { return c.Doubao().Transcribe(ctx, wav, false) }},
+		{Name: "openai", Model: c.ASR.OpenAI.Model, Cloud: true, Named: c.Uses("openai"),
+			File: func(ctx context.Context, wav string) (string, error) { return c.OpenAI().Transcribe(ctx, wav, false) }},
 	}
 }
 
@@ -527,7 +545,7 @@ func (c Config) Fanout(o LoadOpts, local asr.Transcriber) *compare.Fanout {
 }
 
 // cloud names the service a cloud engine's audio goes to.
-var cloud = map[string]l10n.Pair{"doubao": l10n.Pair{"火山引擎", "Volcengine"}}
+var cloud = map[string]l10n.Pair{"doubao": l10n.Pair{"火山引擎", "Volcengine"}, "openai": l10n.Pair{"OpenAI 云端", "OpenAI"}}
 
 // current is the config file (o) as it reads now, c when it no longer
 // loads. Retranscriber and TakesEngines read it alike, so the page offers an
@@ -573,6 +591,31 @@ func (c Config) TakesEngines(o LoadOpts) func() []takes.Engine {
 // Labels is the label file, store.labels, which the Takes page reads and
 // writes.
 func (c Config) Labels() *compare.Labels { return &compare.Labels{Path: c.Store.Labels} }
+
+// Learn reads the labels for the words the user put right and writes them
+// as the learned tables beside the config (learn.Write), which the next
+// take reads; it returns what was learned. A word the user's own correction
+// tables put right already teaches nothing more: a recheck on it would only
+// decode the clip again, and hand the table a form it does not know.
+func (c Config) Learn() ([]learn.Pair, error) {
+	rows, err := c.Labels().Latest()
+	if err != nil {
+		return nil, err
+	}
+	own := post.CorrectionsFiles(func() []string {
+		return slices.DeleteFunc(CorrectionsFiles(), func(p string) bool {
+			return filepath.Base(p) == learn.File && filepath.Base(filepath.Dir(p)) == "corrections.d"
+		})
+	})
+	var labels []learn.Label
+	for id, r := range rows {
+		if r.Ref != "" && r.Delivered != "" {
+			labels = append(labels, learn.Label{ID: id, Delivered: own(r.Delivered), Ref: r.Ref})
+		}
+	}
+	pairs := learn.Pairs(labels, learn.Corpus(c.Store.Data, learn.CorpusTakes))
+	return pairs, learn.Write(ConfigDir(), pairs)
+}
 
 // cloudName is the service a cloud engine's audio goes to, in the user's
 // language; "" for a local engine.

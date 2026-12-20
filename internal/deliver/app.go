@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/caoer/mega-asr/internal/l10n"
@@ -38,15 +39,26 @@ type Target struct {
 	sent    time.Time         // when the pane got its last key: the paste, or the Enter
 	entered bool              // Submit pressed Enter in the pane
 	receipt *mac.PasteReceipt // confirmation from the captured composer
+
+	chatOnce sync.Once   // the chat is asked once, at the target's first record
+	chat     *store.Chat // the chat in front of a chat app then; nil: none
 }
 
 // CopyOnly reports whether the target is the clipboard: a delivery copies
 // the text and presses nothing.
 func (t *Target) CopyOnly() bool { return t.Clipboard }
 
+// ChatOf is whom the chat in front is with when the app running as pid
+// (its bundle id, the name macOS gives it) is a chat app and its window is
+// in front, read off that window now; nil for another app, with chat
+// recognition off, or when the window names nobody. serve sets it.
+var ChatOf func(pid int32, bundle, name string) *store.Chat
+
 // Record is the target as a take's record gives it: kind herdr, app or
 // clipboard, the pane and its workspace, the app by name, pid and bundle id
-// with its focused window's title (for a pane, the terminal that hosts herdr).
+// with its focused window's title (for a pane, the terminal that hosts
+// herdr), and for a chat app the chat in front when the target was first
+// recorded: at a take's start, the chat the take is said into.
 func (t *Target) Record() store.Target {
 	if t.Clipboard {
 		return store.Target{Kind: "clipboard"}
@@ -55,8 +67,13 @@ func (t *Target) Record() store.Target {
 	if t.Pane != "" {
 		kind = "herdr"
 	}
-	return store.Target{Kind: kind, Pane: t.Pane, Workspace: t.Workspace, Agent: t.Agent, App: t.App.Name,
+	r := store.Target{Kind: kind, Pane: t.Pane, Workspace: t.Workspace, Agent: t.Agent, App: t.App.Name,
 		PID: int(t.App.PID), BundleID: t.App.BundleID, Title: t.App.Title}
+	if t.Pane == "" && ChatOf != nil {
+		t.chatOnce.Do(func() { t.chat = ChatOf(t.App.PID, t.App.BundleID, t.App.Name) })
+		r.Chat = t.chat
+	}
+	return r
 }
 
 // Secure reports whether what is typed in the target is secret now: its
@@ -125,6 +142,11 @@ type Deliverer struct {
 	HerdrApps []string      // bundle ids of terminals that host herdr
 	FocusWait time.Duration // how long the captured window has to take focus
 	Settle    time.Duration // between the text and the Enter that sends it
+	// Yield, when set, runs before the frontmost app's focus is read at a
+	// take's start and before a take's text is pasted into an app: a
+	// window of megavoice's own holding the keyboard gives it back, so the
+	// app in front is the one that has it.
+	Yield func()
 }
 
 // Capture locks the target: what is frontmost now.
@@ -141,6 +163,9 @@ func (d Deliverer) Capture() session.Target {
 			t.Agent = p.Agent
 		}
 		return t
+	}
+	if d.Yield != nil {
+		d.Yield()
 	}
 	t := &Target{App: mac.Frontmost(), herdr: d.Herdr}
 	if slices.Contains(d.HerdrApps, t.App.BundleID) {
@@ -236,6 +261,9 @@ func (d Deliverer) DeliverClip(st session.Target, text, clip string) error {
 	case t.App.PID == 0:
 		err = errors.New("no app was frontmost")
 	default:
+		if d.Yield != nil {
+			d.Yield()
+		}
 		t.receipt, err = pasteInto(t.App, text, d.FocusWait, fieldDeadline)
 		return clipboardError(err)
 	}

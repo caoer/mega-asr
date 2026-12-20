@@ -20,6 +20,8 @@ import (
 	"github.com/caoer/mega-asr/internal/app"
 	"github.com/caoer/mega-asr/internal/audio"
 	"github.com/caoer/mega-asr/internal/ctl"
+	"github.com/caoer/mega-asr/internal/l10n"
+	"github.com/caoer/mega-asr/internal/mac"
 )
 
 const usage = `usage: megavoice [--config FILE] [--set KEY=VALUE]... <command> [args]
@@ -121,6 +123,18 @@ const usage = `usage: megavoice [--config FILE] [--set KEY=VALUE]... <command> [
   config show | check [FILE] | init [FILE]
                             the effective settings and their sources; validate
                             a file; write the commented default config
+  wechat check [--scale N] [--app NAME] PNG...
+                            chat recognition on picture files of a chat app's
+                            window, read on this Mac as the menu's WeChat
+                            Recognition reads the window in front: whom the chat is with
+                            and, of WeChat, whose each message is (scale 2 for
+                            a Retina capture, 1 otherwise; --app NAME, as
+                            Telegram, reads the pictures as another chat
+                            app's: the name at the top left of the
+                            conversation); needs no permission
+  wechat warm               read one line of text and print nothing: megavoice
+                            runs it itself when the system has emptied its
+                            compiled recognition models
   version                   this build's id, the chunker version
                             (audio.ChunkerVersion) and the build's commit
 `
@@ -139,6 +153,13 @@ func main() {
 			logToFile()
 			if err := serve(o, nil); err != nil {
 				fmt.Fprintln(os.Stderr, "megavoice:", err)
+				if errors.As(err, new(heldError)) {
+					// opened while another channel's Mega Voice runs: say so,
+					// or the click does nothing visible
+					mac.Alert(l10n.F("%s did not start", "%s 没有启动", app.Name()),
+						l10n.T("Another Mega Voice is running. Quit it from its menu bar icon, then open this app again.",
+							"另一个 Mega Voice 正在运行。先从菜单栏它的图标里选「退出」，再打开本应用。"))
+				}
 				os.Exit(1)
 			}
 			return
@@ -249,6 +270,8 @@ func dispatch(o app.LoadOpts, cmd string, args []string) error {
 		err = remoteCmd(args)
 	case "update":
 		err = updateCmd(args)
+	case "wechat":
+		err = wechatCmd(args, os.Stdout)
 	case "version":
 		fmt.Printf("build\t%s\nchannel\t%s\n", app.BuildID(), app.ChannelName())
 		if app.Version != "" {

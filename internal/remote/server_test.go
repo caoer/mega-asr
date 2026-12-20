@@ -198,10 +198,14 @@ func end(id, action, end, take string) map[string]any {
 func secretOf(t *testing.T, p Pairing) url.Values {
 	t.Helper()
 	u, err := url.Parse(p.URL)
-	if err != nil || u.Scheme != "megavoice" || u.Host != "pair" {
+	if err != nil || u.Scheme != "https" || u.Host != "voice.0xtau.com" || u.Path != "/pair" || u.RawQuery != "" {
 		t.Fatalf("pairing URL %q: %v", p.URL, err)
 	}
-	return u.Query()
+	q, err := url.ParseQuery(u.EscapedFragment())
+	if err != nil {
+		t.Fatalf("pairing URL %q: %v", p.URL, err)
+	}
+	return q
 }
 
 // The whole path: pair with the QR's secret, pinned; the secret is spent;

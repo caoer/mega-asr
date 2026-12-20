@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"regexp"
 	"strings"
@@ -206,7 +208,13 @@ func TestStepKeepsTheTextAndSaysWhy(t *testing.T) {
 		{WhyGuard, func(context.Context, Request) (Reply, error) {
 			return Reply{Edits: []Edit{{From: "海库", To: "Haiku 是 Anthropic 的小模型，适合做这种校对工作"}}}, nil
 		}},
-		{WhyError, func(context.Context, Request) (Reply, error) { return Reply{}, errors.New("no route to host") }},
+		{WhyError, func(context.Context, Request) (Reply, error) { return Reply{}, errors.New("the prompt is gone") }},
+		{WhyOffline, func(context.Context, Request) (Reply, error) {
+			return Reply{}, &url.Error{Op: "Post", URL: "https://api.example", Err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("no route to host")}}
+		}},
+		{WhyOffline, func(context.Context, Request) (Reply, error) {
+			return Reply{}, fmt.Errorf("post: %w", &net.DNSError{Err: "no such host", Name: "api.example", IsNotFound: true})
+		}},
 	} {
 		r := Step{Provider: tc.p, Model: "m", Effort: "low", System: []string{"p"}}.Run(context.Background(), text)
 		if r.Text != text || r.Why != tc.why || r.Err == nil || r.Edits != nil {

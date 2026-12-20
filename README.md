@@ -310,9 +310,20 @@ drives AppKit/CoreGraphics).
   shifts the decode of unrelated speech goes in `rechecks.tsv` (and
   `rechecks.d/*.tsv`) instead, as `trigger<TAB>term[, term]`: FunASR decodes
   a chunk whose text holds the trigger (any case) a second time with the
-  terms added and keeps that text, unless that decode's hot-word pass did not
-  end at EOG (cut by the loop guard or the token cap), when the first text
-  stands; every other chunk is decoded once, as without the file.
+  terms added and takes what that decode put where the trigger stood — the
+  rest of the chunk keeps its first text — unless that decode's hot-word pass
+  did not end at EOG (cut by the loop guard or the token cap), when the first
+  text stands whole; every other chunk is decoded once, as without the file.
+  megavoice writes `rechecks.d/learned.tsv` and `corrections.d/learned.tsv`
+  itself, whole, each time a label is saved and at start (`internal/learn`):
+  a word a label put right — a short stretch that sounds like what replaced
+  it, not text added and not a sentence said another way — is a recheck, and
+  a correction once the same word was put right in two takes. A heard form
+  in more than one in fifty of the newest takes is an everyday word and
+  makes no rule; one Chinese character put right is learned with the
+  neighbour every instance shares. Changing or clearing the label takes its
+  rule away, and a word your own `corrections.tsv` puts right already is not
+  learned again. The side window shows each take's learned words.
   With the model step on (`[refine]`), the model is told these terms too: the
   hot words, what the corrections table corrects to, then `glossary.txt` and
   `glossary.d/*.txt` (one term per line, for terms not worth a hot-word slot;

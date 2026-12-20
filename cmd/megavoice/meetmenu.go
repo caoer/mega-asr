@@ -105,6 +105,7 @@ const (
 	actEdit      // arg: a file to open in the text editor, written empty (a prompt: the built-in) when absent
 	actModel     // ask for refine.model, arg its value now, then set it
 	actKey       // Set API Key…: ask for the model step's key and keep it once a test call passes
+	actWeChat    // open the side window
 )
 
 type act struct {
@@ -384,8 +385,10 @@ type voiceState struct {
 	Take          voiceTake         // the dictation take recording now
 	Release       string            // a staging build's update or model-download line
 	Staging       bool              // the build friends install: the menu offers 检查更新 and leaves out compare, hotwords, corrections and checks
+	NoFeed        bool              // a channel build with no release feed (a test channel): no 检查更新
 	Update        []string          // update.command: a dev build's 检查更新, its installer's command; empty offers none
 	Refine        refineSettings    // the file's: read at every take
+	WeChat        bool              // wechat.on, the file's: the menu's switch applies it at once
 }
 
 // refineSettings is the model step as the config file reads.
@@ -569,7 +572,8 @@ type compareSettings struct {
 var engines = []struct {
 	key   string
 	label l10n.Pair
-}{{"funasr", l10n.Pair{"Fun-ASR (local)", "Fun-ASR（本地）"}}, {"doubao", l10n.Pair{"Doubao 2.0 (cloud)", "豆包 2.0（云端）"}}}
+}{{"funasr", l10n.Pair{"Fun-ASR (local)", "Fun-ASR（本地）"}}, {"doubao", l10n.Pair{"Doubao 2.0 (cloud)", "豆包 2.0（云端）"}},
+	{"openai", l10n.Pair{"OpenAI (cloud)", "OpenAI（云端）"}}}
 
 func engineLabel(k string) string {
 	for _, e := range engines {
@@ -728,9 +732,13 @@ func (v voiceState) rows() []row {
 	for _, e := range engines {
 		engs = append(engs, pick(engineLabel(e.key), e.key == f.Engine, "asr.engine", strconv.Quote(e.key)))
 	}
-	engs = append(engs, row{sep: true}, row{title: l10n.T("Doubao streams each take as you speak;", "豆包边说边识别；")}, row{title: l10n.T("Fun-ASR stands in when it fails (offline)", "它出错时（离线）由 Fun-ASR 接替")})
+	engs = append(engs, row{sep: true}, row{title: l10n.T("Doubao streams each take as you speak; OpenAI hears it at the stop;", "豆包边说边识别，OpenAI 停下后识别；")}, row{title: l10n.T("Fun-ASR stands in when they fail (offline)", "它们出错时（离线）由 Fun-ASR 接替")})
 	rs = append(rs, setting(l10n.T("Engine", "引擎"), engineLabel(f.Engine), engineLabel(r.Engine), engs))
 	rs = append(rs, v.refineRow())
+	rs = append(rs,
+		row{title: l10n.T("WeChat Recognition", "微信识别"), enabled: v.FileErr == "", checked: v.WeChat, act: &act{kind: actSet, key: "wechat.on", arg: strconv.FormatBool(!v.WeChat)}},
+		row{title: l10n.T("WeChat Recognition Window…", "微信识别窗口…"), enabled: true, act: &act{kind: actWeChat}},
+	)
 	if !v.Staging {
 		rs = append(rs, v.compareRows(r.Engine)...)
 		rs = append(rs,
@@ -763,7 +771,7 @@ func (v voiceState) rows() []row {
 // updateArgv is what 检查更新… runs: a staging build checks its release feed,
 // a dev build runs the update.command its installer set; nil offers no row.
 func (v voiceState) updateArgv() []string {
-	if v.Staging {
+	if v.Staging && !v.NoFeed {
 		return []string{"megavoice", "update"}
 	}
 	if len(v.Update) > 0 {

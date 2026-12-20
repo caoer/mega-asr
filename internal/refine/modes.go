@@ -20,10 +20,11 @@ const (
 const FixWords = "fix-words"
 
 // Modes are the modes the app comes with: fix-words, then the text modes
-// tidy (the dictation written as meant: fillers, repeats, punctuation) and
-// translate (by meaning). A prompt file of any other name is a text mode
-// too.
-var Modes = []string{FixWords, "tidy", "translate"}
+// tidy (the dictation written as meant: fillers, repeats, punctuation),
+// concise (what was said more than once said once, three or more items as a
+// list) and translate (by meaning). A prompt file of any other name is a
+// text mode too.
+var Modes = []string{FixWords, "tidy", "concise", "translate"}
 
 // ModeName is how the app names a mode to the person: the names of the
 // modes it comes with, else the prompt file's name.
@@ -33,6 +34,8 @@ func ModeName(mode string) string {
 		return l10n.T("Fix Words Only", "只改词")
 	case "tidy":
 		return l10n.T("Rewrite", "转译")
+	case "concise":
+		return l10n.T("Concise", "精简")
 	case "translate":
 		return l10n.T("Translate", "按意思翻译")
 	}

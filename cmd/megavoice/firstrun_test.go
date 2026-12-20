@@ -137,3 +137,28 @@ func TestFetchModelsAsksOnlyForTheMissing(t *testing.T) {
 		t.Fatalf("file requests %q, want the two missing only", p.ranges)
 	}
 }
+
+// A build with no release page takes every model of the root from its pin,
+// by absolute URL and with no grant.
+func TestFetchFilesFromPinsWithoutAPage(t *testing.T) {
+	p := newModelPage(t)
+	if len(pinnedModels) != len(app.Models) {
+		t.Fatalf("%d pins for %d models", len(pinnedModels), len(app.Models))
+	}
+	var set []modelFile
+	for i, n := range app.Models {
+		pin := pinnedModels[i]
+		if sum, err := hex.DecodeString(pin.SHA256); pin.Name != n || !strings.HasPrefix(pin.URL, "https://") || err != nil || len(sum) != sha256.Size || pin.Size <= 0 {
+			t.Fatalf("pin %d is %+v, want %s at an https URL with its sha256 and size", i, pin, n)
+		}
+		sum := sha256.Sum256(p.files[n])
+		set = append(set, modelFile{Name: n, URL: p.srv.URL + "/f/s/" + n, SHA256: hex.EncodeToString(sum[:]), Size: int64(len(p.files[n]))})
+	}
+	root := t.TempDir()
+	if err := fetchFiles(context.Background(), direct{}, root, app.MissingModels(root), set, func(int64, int64) {}); err != nil {
+		t.Fatal(err)
+	}
+	if m := app.MissingModels(root); len(m) != 0 {
+		t.Fatalf("missing after the fetch: %v", m)
+	}
+}

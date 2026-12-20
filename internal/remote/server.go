@@ -33,7 +33,7 @@ const ServiceType = "_megavoice-ctl._tcp"
 
 // The protocol's bounds (doc.go).
 const (
-	PairLife   = 2 * time.Minute  // a pairing secret's life
+	PairLife   = 24 * time.Hour   // a pairing secret's life
 	Fresh      = 6 * time.Second  // a start older than this is refused
 	HelloWait  = 10 * time.Second // a connection's first message comes within this
 	MaxMessage = 4096             // bytes in one message

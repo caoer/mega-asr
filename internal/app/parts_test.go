@@ -47,7 +47,7 @@ func TestRetranscribersNameWhatTheConfigRuns(t *testing.T) {
 		for _, e := range Default().TakesEngines(o)() {
 			listed[e.Name] = e.Named
 		}
-		if len(listed) != 2 || listed["doubao"] != c.named || !listed["funasr"] {
+		if len(listed) != 3 || listed["doubao"] != c.named || !listed["funasr"] || listed["openai"] {
 			t.Errorf("%s: the page lists %v; want doubao named %v", c.name, listed, c.named)
 		}
 	}

@@ -10,6 +10,7 @@ package names
 import (
 	"encoding/json"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -263,7 +264,31 @@ func syllableOf(c rune) syllable {
 	if len(p) == 0 {
 		return syllable{final: string(c)}
 	}
-	s := p[0]
+	return foldReading(p[0])
+}
+
+var every = func() pinyin.Args {
+	a := pinyin.NewArgs()
+	a.Heteronym = true
+	return a
+}()
+
+// Readings is every reading of c as the scan folds it, each an initial and
+// a final, the most common first; none for a character with no reading.
+func Readings(c rune) [][2]string {
+	var out [][2]string
+	for _, p := range pinyin.SinglePinyin(c, every) {
+		s := foldReading(p)
+		if r := [2]string{s.initial, s.final}; !slices.Contains(out, r) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// foldReading is a toneless pinyin reading split into initial and final
+// under the dialect fold.
+func foldReading(s string) syllable {
 	var ini string
 	for _, x := range initials {
 		if strings.HasPrefix(s, x) && len(s) > len(x) {

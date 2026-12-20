@@ -308,7 +308,6 @@ key_file = "/keys/other.key"
 		{"[refine.context]\nbrowser = true\n", "unknown key refine.context.browser"},
 		{"[refine.providers.gateway]\nkind = \"anthropic\"\nbase_url = \"https://g.example\"\nkey_file = \"/k\"\nkey = \"sk\"\n", "unknown key refine.providers.gateway.key"},
 		{"[refine]\non = true\n", "refine.provider: \"\" is not a [refine.providers.<name>] table"},
-		{"[refine]\non = true\nprovider = \"o\"\n[refine.providers.o]\nkind = \"openai\"\nbase_url = \"https://o.example/v1\"\nkey_file = \"/k\"\n", "refine.provider: o is kind openai"},
 		{"[refine]\nmode = \"../rewrite\"\n", "refine.mode: \"../rewrite\" is not a mode"},
 		{"[refine]\nmode = \"\"\n", "refine.mode: \"\" is not a mode"},
 		{"[refine]\neffort = \"max\"\n", "refine.effort"},
@@ -757,7 +756,24 @@ func TestModeNamesDifferingOnlyInCase(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got, want := RefineModeNames(), []string{"fix-words", "tidy", "translate", "Meeting-Notes"}; !slices.Equal(got, want) {
+	if got, want := RefineModeNames(), []string{"fix-words", "tidy", "concise", "translate", "Meeting-Notes"}; !slices.Equal(got, want) {
 		t.Errorf("modes offered %q, want %q", got, want)
+	}
+}
+
+// A provider of kind openai loads and calls through chat completions; one of
+// kind anthropic through the Messages API.
+func TestRefineProviderKindPicksItsClient(t *testing.T) {
+	dir := isolate(t)
+	writeConfig(t, dir, "[refine]\non = true\nprovider = \"o\"\nmodel = \"gpt-5.4-mini\"\n[refine.providers.o]\nkind = \"openai\"\nbase_url = \"https://api.openai.com\"\nkey_file = \"/k\"\n")
+	l, err := Load(LoadOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := l.Refine.Providers["o"].Provider("sk").(refine.OpenAI); !ok || p.Key != "sk" || p.BaseURL != "https://api.openai.com" {
+		t.Fatalf("openai provider = %#v", l.Refine.Providers["o"].Provider("sk"))
+	}
+	if _, ok := (RefineProviderConfig{Kind: "anthropic", BaseURL: "https://api.anthropic.com"}).Provider("sk").(refine.Anthropic); !ok {
+		t.Fatal("anthropic kind is not the Messages API client")
 	}
 }

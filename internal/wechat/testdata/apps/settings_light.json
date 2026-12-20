@@ -1,0 +1,56 @@
+{
+ "width": 1280,
+ "height": 960,
+ "scale": 2,
+ "app": {
+  "bundle": "ru.keepcoder.Telegram",
+  "name": "Telegram"
+ },
+ "lines": [
+  {
+   "text": "通用",
+   "box": [
+    80,
+    131,
+    152,
+    166
+   ],
+   "role": "heading"
+  },
+  {
+   "text": "开机时启动",
+   "box": [
+    80,
+    228,
+    220,
+    256
+   ],
+   "role": "row"
+  },
+  {
+   "text": "新消息通知",
+   "box": [
+    80,
+    316,
+    220,
+    344
+   ],
+   "role": "row"
+  },
+  {
+   "text": "语言",
+   "box": [
+    80,
+    404,
+    136,
+    432
+   ],
+   "role": "row"
+  }
+ ],
+ "expect": {
+  "title": "",
+  "group": false,
+  "count": 0
+ }
+}

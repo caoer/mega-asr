@@ -84,6 +84,7 @@ func TestBundleName(t *testing.T) {
 		{"staging", "", "Mega Voice"},
 		{"staging", "Mega Voice", "Mega Voice"},
 		{"", "Mega Voice Dev", "Mega Voice Dev"},
+		{"wechat", "Mega Voice 微信版", "Mega Voice 微信版"},
 	} {
 		dir := t.TempDir()
 		bin := filepath.Join(dir, "megavoice")
@@ -122,7 +123,7 @@ func TestBundleName(t *testing.T) {
 			}
 		}
 	}
-	if out, err := bundleNamed(t, "../../packaging/Info.plist", "", "Mega</string>"); err == nil || !strings.Contains(out, "is not [A-Za-z0-9 -]") {
+	if out, err := bundleNamed(t, "../../packaging/Info.plist", "", "Mega</string>"); err == nil || !strings.Contains(out, "has one of") {
 		t.Fatalf("a NAME with markup: err %v, output %q; want a refusal", err, out)
 	}
 }

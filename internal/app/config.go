@@ -54,6 +54,24 @@ type Config struct {
 	// Remote lets a paired iPhone (and the watch through it) start and stop
 	// this Mac's takes.
 	Remote RemoteConfig `toml:"remote"`
+	// WeChat is WeChat recognition: while on, the WeChat window in front is
+	// read about once a second for whom the chat is with and the user's own
+	// lines in it.
+	WeChat WeChatConfig `toml:"wechat"`
+}
+
+// WeChatConfig is [wechat]: chat recognition. Of WeChat's window in front
+// it reads whom the chat is with and the messages; of another chat app's
+// in wechat.AppOf's list, whom the chat is with and no message. What is
+// read stays on this Mac, in the chat records, the takes' records and the
+// side window: it never goes to the model step, a speech engine, the
+// network or the logs.
+type WeChatConfig struct {
+	On bool `toml:"on"` // read the chat app's window in front; the menu's 微信识别 switch
+	// KeepPartner keeps the partner's lines in the chat records beside the
+	// user's own, as their context; off, they are dropped before anything
+	// is written
+	KeepPartner bool `toml:"keep_partner"`
 }
 
 // RemoteConfig is the phones' listener (internal/remote): off unless
@@ -204,13 +222,25 @@ type TakeConfig struct {
 
 // ASRConfig selects the engine; each engine has its own table under [asr].
 type ASRConfig struct {
-	Engine string       `toml:"engine"` // funasr (local) or doubao (cloud)
+	Engine string       `toml:"engine"` // funasr (local), doubao or openai (cloud)
 	FunASR FunASRConfig `toml:"funasr"`
 	Doubao DoubaoConfig `toml:"doubao"`
+	OpenAI OpenAIConfig `toml:"openai"`
 }
 
 // Engines are the engines asr.engine and compare.engines can name.
-var Engines = []string{"funasr", "doubao"}
+var Engines = []string{"funasr", "doubao", "openai"}
+
+// OpenAIConfig is OpenAI's transcription endpoint: the take is sent when it
+// ends. The key stays in its own file: the config names the file, never the key.
+type OpenAIConfig struct {
+	BaseURL  string `toml:"base_url"` // https://api.openai.com, or a gateway's route for that API
+	Model    string `toml:"model"`    // gpt-transcribe
+	Language string `toml:"language"` // zh; "" lets the model tell
+	KeyFile  string `toml:"key_file"` // the file holding the key
+	KeyVar   string `toml:"key_var"`  // the KEY=value line in key_file that holds it; "" when the file is the key alone
+	Hotwords bool   `toml:"hotwords"` // send hotwords.txt as the prompt
+}
 
 // DoubaoConfig is Doubao streaming ASR 2.0 on the Volcengine Agent Plan.
 // The key stays in its own file: the config names the file, never the key.
@@ -273,7 +303,7 @@ type NamesConfig struct {
 // stays in Recordings.
 type RefineConfig struct {
 	On        bool   `toml:"on"`
-	Mode      string `toml:"mode"`       // fix-words (an edit list), or a text mode: tidy, translate or any modes.d/<name>.md
+	Mode      string `toml:"mode"`       // fix-words (an edit list), or a text mode: tidy, concise, translate or any modes.d/<name>.md
 	Provider  string `toml:"provider"`   // the [refine.providers.<name>] table the call goes to
 	Model     string `toml:"model"`      // the provider's model id
 	Effort    string `toml:"effort"`     // off, low, medium or high: how much the model thinks
@@ -542,7 +572,8 @@ func Default() Config {
 		}, Doubao: DoubaoConfig{
 			URL: "wss://openspeech.bytedance.com/api/v3/plan/sauc/bigmodel_async", ResourceID: "volc.seedasr.sauc.duration",
 			KeyFile: filepath.Join(ConfigDir(), "doubao.key"), TwoPass: true, Hotwords: true,
-		}},
+		}, OpenAI: OpenAIConfig{BaseURL: "https://api.openai.com", Model: "gpt-transcribe", Language: "zh",
+			KeyFile: filepath.Join(ConfigDir(), "openai.key"), Hotwords: true}},
 		Postprocess: PostConfig{JoinWords: []string{}},
 		Names: NamesConfig{On: true, People: filepath.Join(ConfigDir(), "people.json"),
 			KeyFile: filepath.Join(ConfigDir(), "typesafe.key"), Threshold: 0.5, Timeout: MS(1500)},
@@ -553,6 +584,7 @@ func Default() Config {
 		Update:  UpdateConfig{Command: []string{}},
 		Store:   StoreConfig{Data: DataDir(), Labels: filepath.Join(dataHome(), "megavoice", "labels.jsonl")},
 		Compare: CompareConfig{Engines: []string{"funasr", "doubao"}, Addr: "127.0.0.1:7865"},
+		WeChat:  WeChatConfig{KeepPartner: true},
 		Meeting: MeetingConfig{
 			Data:    meetingDir(),
 			Capture: MeetingCaptureConfig{Apps: []string{"com.electron.lark.helper", "us.zoom.xos"}, Mic: "default"},
@@ -666,7 +698,7 @@ func Load(o LoadOpts) (Loaded, error) {
 			return l, err
 		}
 	}
-	for _, p := range []*string{&l.Store.Data, &l.Store.Labels, &l.ASR.Doubao.KeyFile, &l.Names.People, &l.Names.KeyFile, &l.ASR.FunASR.Root, &l.ASR.FunASR.LLM, &l.Meeting.Data, &l.Meeting.Align.FeishuArchive, &l.Meeting.Ingest.Wiki, &l.Meeting.Page.TokenFile, &l.Meeting.Ingest.Repos, &l.Meeting.Ingest.Assets, &l.MicServer.State, &l.MicServer.Socket, &l.Remote.State, &l.Remote.Relay.ProvisionKey, &l.Remote.Relay.RoomTagKey, &l.Keypad.State} {
+	for _, p := range []*string{&l.Store.Data, &l.Store.Labels, &l.ASR.Doubao.KeyFile, &l.ASR.OpenAI.KeyFile, &l.Names.People, &l.Names.KeyFile, &l.ASR.FunASR.Root, &l.ASR.FunASR.LLM, &l.Meeting.Data, &l.Meeting.Align.FeishuArchive, &l.Meeting.Ingest.Wiki, &l.Meeting.Page.TokenFile, &l.Meeting.Ingest.Repos, &l.Meeting.Ingest.Assets, &l.MicServer.State, &l.MicServer.Socket, &l.Remote.State, &l.Remote.Relay.ProvisionKey, &l.Remote.Relay.RoomTagKey, &l.Keypad.State} {
 		*p = expandHome(*p)
 	}
 	for name, p := range l.Refine.Providers {
@@ -794,6 +826,18 @@ func (c Config) validate() []string {
 			bad("asr.doubao.key_file", "%v", err)
 		}
 	}
+	o := c.ASR.OpenAI
+	if u, err := url.Parse(o.BaseURL); err != nil || u.Scheme != "https" || u.Host == "" {
+		bad("asr.openai.base_url", "%q is not an https URL", o.BaseURL)
+	}
+	if o.Model == "" {
+		bad("asr.openai.model", "empty")
+	}
+	if c.Uses("openai") {
+		if _, err := o.Key(); err != nil {
+			bad("asr.openai.key_file", "%v", err)
+		}
+	}
 	if t := c.Names.Threshold; t <= 0 || t > 1 {
 		bad("names.threshold", "%v is outside (0, 1]", t)
 	}
@@ -829,11 +873,8 @@ func (c Config) validate() []string {
 		}
 	}
 	if r.On {
-		switch p, ok := r.Providers[r.Provider]; {
-		case !ok:
+		if _, ok := r.Providers[r.Provider]; !ok {
 			bad("refine.provider", "%q is not a [refine.providers.<name>] table; the step needs one, with your own key", r.Provider)
-		case p.Kind == "openai":
-			bad("refine.provider", "%s is kind openai, which this build has no client for", r.Provider)
 		}
 		if r.Model == "" {
 			bad("refine.model", "empty while on is true")
@@ -1007,6 +1048,17 @@ func (d DoubaoConfig) Key() (string, error) { return readKey(d.KeyFile, d.KeyVar
 
 // Key reads the provider's key from key_file, the whole file.
 func (p RefineProviderConfig) Key() (string, error) { return readKey(p.KeyFile, "") }
+
+// Key reads the OpenAI key as DoubaoConfig.Key reads Doubao's.
+func (o OpenAIConfig) Key() (string, error) { return readKey(o.KeyFile, o.KeyVar) }
+
+// Provider is the client for p's kind of API, calling with key.
+func (p RefineProviderConfig) Provider(key string) refine.Provider {
+	if p.Kind == "openai" {
+		return refine.OpenAI{BaseURL: p.BaseURL, Key: key}
+	}
+	return refine.Anthropic{BaseURL: p.BaseURL, Key: key}
+}
 
 // PromptPath is the mode's prompt file beside the config, modes.d/<mode>.md.
 func (r RefineConfig) PromptPath() string { return filepath.Join(ConfigDir(), "modes.d", r.Mode+".md") }
@@ -1182,6 +1234,16 @@ func stateHome() string {
 // DataDir is where megavoice keeps its takes by default.
 func DataDir() string { return filepath.Join(dataHome(), "megavoice", "utterances") }
 
+// WeChatDir holds WeChat recognition's chat records, one JSONL file a chat.
+func WeChatDir() string { return filepath.Join(dataHome(), "megavoice", "wechat") }
+
+// RecognitionModelsDir holds megavoice's copy of the text recognition
+// models macOS compiled for it (mac.SaveModels), put back when the system
+// empties its cache of them.
+func RecognitionModelsDir() string {
+	return filepath.Join(dataHome(), "megavoice", "recognition-models")
+}
+
 // FinetuneDir holds fine-tune exports, <run>/<model>.gguf, the files
 // asr.funasr.llm names; the menu offers each.
 func FinetuneDir() string { return filepath.Join(dataHome(), "mega-asr", "finetune") }
@@ -1267,6 +1329,9 @@ var builtInPrompts = map[string][]string{
 		"78586899f0b3328071e5e38835d6e9f5c6e2c683b6b793378c6ac2a21bb6ac10",
 		"dde24a2c19d426ffd27e6e1cdef6d73c94025d85a7a4228b32bff92686a609af",
 		"e4c1e36e6d49edb84f9d6b6566e91d3eba757ac7cb5df6aa9b23fa8acf54c39d",
+	},
+	"concise": {
+		"7c2e2dc7bc6f79acbe91a32e597fd14e4bcaaa78acb5a3aaf880a8b0fd834189",
 	},
 	"translate": {
 		"d82e4b2ab4f7eb6d1715772e64b5ca038eabb08081f61f877e5e013d8e55372d",

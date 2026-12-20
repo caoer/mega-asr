@@ -85,7 +85,7 @@ func record(o app.LoadOpts, args []string) error {
 func transcribe(o app.LoadOpts, args []string) error {
 	fs := flag.NewFlagSet("transcribe", flag.ContinueOnError)
 	plain := fs.Bool("plain", false, "no hotwords, no corrections")
-	engine := fs.String("engine", "", "funasr or doubao (default asr.engine)")
+	engine := fs.String("engine", "", "funasr, doubao or openai (default asr.engine)")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 1 {
 		return exitCode(2)
 	}
@@ -175,6 +175,7 @@ func newDecoder(c app.Config, engine string, plain bool) (*decoder, error) {
 	if plain {
 		tr, pc = c.PlainTranscriber(), nil
 		c.ASR.Doubao.Hotwords = false
+		c.ASR.OpenAI.Hotwords = false
 	}
 	tmp, err := os.MkdirTemp("", "megavoice-transcribe")
 	if err != nil {

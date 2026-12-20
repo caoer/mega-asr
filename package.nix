@@ -108,6 +108,13 @@ buildGo127Module {
 
   nativeBuildInputs = lib.optional stdenv.hostPlatform.isDarwin perl;
 
+  # The build sandbox gives Vision no text recognition (CRImageReaderError 9, no home to
+  # compile its models into), so the two tests that read pixels through it run outside
+  # the build: `go test ./cmd/megavoice` on a Mac.
+  checkFlags = lib.optionals stdenv.hostPlatform.isDarwin [
+    "-skip=^(TestSideShowsTheNewestLook|TestRecognitionMendsItself)$"
+  ];
+
   # One link gives both binaries megavoice's UUID; megameet gets its own
   # before it is bundled, and the build fails if either is not as set.
   postInstall = lib.optionalString stdenv.hostPlatform.isDarwin ''

@@ -585,7 +585,8 @@ func keypadTo(evs []store.Event) error {
 
 // label answers POST /takes/api/label {"id", "ref", "note", "correct",
 // "clear"} (compare.Label): the take's label appended to the label file,
-// answered with the row it got.
+// answered with the row it got. The labels are then read again for the
+// words they put right (Relearn).
 func (h *Handler) label(w http.ResponseWriter, r *http.Request) {
 	var in compare.Label
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil { // a long take's text
@@ -601,6 +602,8 @@ func (h *Handler) label(w http.ResponseWriter, r *http.Request) {
 		refuse(w, err)
 		return
 	}
+	h.index.relabel()
+	go h.Relearn()
 	reply(w, row, nil)
 }
 

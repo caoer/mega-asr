@@ -9,13 +9,16 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/caoer/mega-asr/internal/textdiff"
 )
 
 // A Recheck is a hot word given only to the clips that need it. A term the
 // model mishears (it writes "password" for a spoken "passkey") is fixed by
 // listing it, but a standing hot word shifts the decode of every clip; a
 // Recheck lists it only when the clip's first decode holds the Trigger, and
-// takes the decode with it in place of the first.
+// takes from the decode with it what that decode put where the Trigger
+// stood: the rest of the clip keeps its first decode.
 type Recheck struct {
 	Trigger string   // matched in the first decode's text, any case
 	Terms   []string // added to the clip's hot words for the second decode
@@ -60,9 +63,10 @@ func ReadRechecks(paths ...string) []Recheck {
 
 // Rechecking decodes each clip with Transcriber and, when the text holds a
 // Recheck's trigger, decodes it again with that Recheck's terms added to the
-// hot words. A clip without a trigger gets the first decode unchanged; a
-// failed second decode keeps the first, and so does one whose hot-word pass
-// did not end at EOG (ErrRecheckCut).
+// hot words, and takes what the second decode put at the triggers (adopt).
+// A clip without a trigger gets the first decode unchanged; a failed second
+// decode keeps the first, and so does one whose hot-word pass did not end
+// at EOG (ErrRecheckCut).
 type Rechecking struct {
 	Transcriber
 	Rechecks func() []Recheck // read per clip; nil means none
@@ -73,11 +77,12 @@ func (r Rechecking) Transcribe(ctx context.Context, wav string, whole bool) (str
 	if err != nil || r.Rechecks == nil {
 		return text, err
 	}
-	var add []string
+	var add, triggers []string
 	low := strings.ToLower(text)
 	for _, rc := range r.Rechecks() {
 		if strings.Contains(low, strings.ToLower(rc.Trigger)) {
 			add = append(add, rc.Terms...)
+			triggers = append(triggers, rc.Trigger)
 		}
 	}
 	if len(add) == 0 {
@@ -88,7 +93,59 @@ func (r Rechecking) Transcribe(ctx context.Context, wav string, whole bool) (str
 		log.Printf("asr: recheck of %s: %v; the first decode stands", filepath.Base(wav), err)
 		return text, nil
 	}
-	return again, nil
+	return adopt(text, again, triggers), nil
+}
+
+// adopt is the first decode with what the recheck's decode put where a
+// trigger stood. A hot word moves more of a clip than the word it is for —
+// a comma, a numeral, a word dropped far from it — and none of that is
+// evidence; a change is taken only where it touches a trigger. Texts too
+// long to lay side by side keep the first decode.
+func adopt(first, again string, triggers []string) string {
+	a, b := textdiff.Tokenize(first), textdiff.Tokenize(again)
+	segs, ok := textdiff.Align(a, b)
+	if !ok {
+		return first
+	}
+	// at[i] is where a[i] starts in first, in bytes; at[len(a)] its end
+	at := make([]int, len(a)+1)
+	for i, t := range a {
+		at[i+1] = at[i] + len(t.Text)
+	}
+	low := strings.ToLower(first)
+	if len(low) != len(first) { // a letter whose lower case is another length: match as written
+		low = first
+	}
+	var spans [][2]int
+	for _, t := range triggers {
+		t = strings.ToLower(t)
+		for from := 0; t != ""; {
+			i := strings.Index(low[from:], t)
+			if i < 0 {
+				break
+			}
+			spans = append(spans, [2]int{from + i, from + i + len(t)})
+			from += i + len(t)
+		}
+	}
+	touches := func(s textdiff.Seg) bool {
+		lo, hi := at[s.A0], at[s.A1]
+		for _, sp := range spans {
+			if lo < sp[1] && hi > sp[0] || lo == hi && lo > sp[0] && lo < sp[1] {
+				return true
+			}
+		}
+		return false
+	}
+	var out strings.Builder
+	for _, s := range segs {
+		if s.Same || !touches(s) {
+			out.WriteString(textdiff.Join(a[s.A0:s.A1]))
+			continue
+		}
+		out.WriteString(textdiff.Join(b[s.B0:s.B1]))
+	}
+	return out.String()
 }
 
 // TranscribeFunc is a function as a Transcriber.

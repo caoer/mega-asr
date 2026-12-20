@@ -4,6 +4,7 @@ package main
 
 import (
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -57,5 +58,34 @@ func TestImplicitResendSkipsPhoneAndUncertainTakes(t *testing.T) {
 	}
 	if id, err := newestUndelivered(s.Dir, time.Date(2020, 4, 17, 10, 42, 0, 0, time.Local)); err != nil || id != "20200417-103800" {
 		t.Fatalf("implicit resend %q %v", id, err)
+	}
+}
+
+// After the Mac moves from Beijing to New York, `megavoice takes` lists the
+// morning takes named on New York's clock first, though the evening take
+// named on Beijing's sorts higher by name.
+func TestTakesNewestFirstAcrossATimeZoneChange(t *testing.T) {
+	dir := t.TempDir()
+	beijing, newYork := time.FixedZone("CST", 8*3600), time.FixedZone("EST", -5*3600)
+	for _, at := range []time.Time{
+		time.Date(2026, 12, 10, 17, 50, 2, 0, beijing),
+		time.Date(2026, 12, 10, 17, 55, 2, 0, beijing),
+		time.Date(2026, 12, 10, 5, 10, 22, 0, newYork),
+		time.Date(2026, 12, 10, 8, 11, 18, 0, newYork),
+	} {
+		if err := store.Append(filepath.Join(dir, at.Format("20060102-150405")), store.Event{At: at, Ev: "start"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := listTakes(dir, takesArgs{N: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, r := range rows {
+		got = append(got, r.ID)
+	}
+	if want := []string{"20261210-081118", "20261210-051022", "20261210-175502"}; !slices.Equal(got, want) {
+		t.Fatalf("takes %v, want %v", got, want)
 	}
 }

@@ -73,7 +73,7 @@ func SetRefineKey(ctx context.Context, path, key string, check func(Config) []st
 	ctx, cancel := context.WithTimeout(ctx, keyTestLimit)
 	defer cancel()
 	t0 := time.Now()
-	_, err = refine.Anthropic{BaseURL: p.BaseURL, Key: key}.Refine(ctx, refine.Request{Model: r.Model, Effort: r.Effort,
+	_, err = p.Provider(key).Refine(ctx, refine.Request{Model: r.Model, Effort: r.Effort,
 		System: []string{prompt}, Dictation: keyTestText, Output: refine.OutputOf(r.Mode)})
 	took := time.Since(t0)
 	if err != nil {

@@ -23,12 +23,19 @@
 // # Pairing
 //
 // The Mac's pairing page (menu › iPhone 遥控…, the loopback Takes listener)
-// shows a QR code of a URL:
+// shows a QR code of a URL, and copies it as text:
 //
-//	megavoice://pair?v=1&name=<Mac name>&port=<port>&fp=<64 hex>&s=<secret>&ip=<IPv4>,<IPv4>
+//	https://voice.0xtau.com/pair#v=1&name=<Mac name>&port=<port>&fp=<64 hex>&s=<secret>&ip=<IPv4>,<IPv4>
 //
-// s is 16 random bytes, base64url without padding; it is live PairLife (2
-// min) and pairs one phone, then it is gone. ip lists the Mac's LAN IPv4
+// The fields sit in the fragment, which no server receives. Tapped in
+// Telegram or Safari, or read by the iPhone Camera, iOS opens the phone app
+// with it as a universal link; shown in a browser instead, the relay's page
+// at that path opens app.0xdao.megavoice.iphone://pair?<the same fields>, the
+// team-key app's own bundle-id scheme, which no other install claims. The phone
+// app reads both forms, and the earlier megavoice://pair?<fields> when pasted.
+//
+// s is 16 random bytes, base64url without padding; it is live PairLife (24
+// h) and pairs one phone, then it is gone. ip lists the Mac's LAN IPv4
 // addresses for a phone that cannot browse. The phone pins fp, connects, and
 // sends as its first message
 //

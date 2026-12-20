@@ -68,6 +68,8 @@ type server struct {
 	dlv      deliver.Deliverer // the controller's, for the targets a resend names
 	refine   *app.RefineStage  // the controller's model step, for the takes page's run again
 	ov       *mac.Overlay
+	wechat   *wechatWatch
+	side     *mac.WebPanel // the side window
 	taps     chan tapIn
 
 	mu     sync.Mutex
@@ -97,6 +99,12 @@ type panelState struct {
 // unreferenced *os.File would be closed by its finalizer, dropping the lock.
 var lockFile *os.File
 
+// heldError is lock's refusal: another serve, this app's or another
+// channel's sharing the state directory, holds the lock.
+type heldError struct{ path string }
+
+func (e heldError) Error() string { return "another megavoice serve holds " + e.path }
+
 // lock takes the single-instance lock.
 func lock(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -109,7 +117,7 @@ func lock(dir string) error {
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()
-		return fmt.Errorf("another megavoice serve holds %s", path)
+		return heldError{path}
 	}
 	lockFile = f
 	return nil
@@ -221,6 +229,10 @@ func (s *server) ready() {
 	s.refine = stage
 	stage.Clip = &refine.ClipWatch{Board: mac.Clipboard{}, On: stage.ClipboardOn}
 	s.lifetime.start(stage.Clip.Run)
+	s.wechat = newWeChatWatch(s.cfg.WeChat)
+	deliver.ChatOf = s.wechat.chatOf
+	s.lifetime.start(s.wechat.run)
+	s.side = mac.NewWebPanel(app.Name())
 	s.dlv = deliver.Deliverer{
 		Pane:      s.flag.pane,
 		Agents:    stage.NotesAgent,
@@ -228,6 +240,7 @@ func (s *server) ready() {
 		HerdrApps: s.cfg.Deliver.HerdrApps,
 		FocusWait: time.Second,
 		Settle:    150 * time.Millisecond,
+		Yield:     s.side.Yield,
 	}
 	var dlv session.Deliverer = s.dlv
 	var deskRouter *deliver.Router
@@ -323,6 +336,8 @@ func (s *server) ready() {
 	s.ctrl.Recover()
 	s.startPhones()
 	s.takes = takes.New(s.cfg.Store.Data, s.cfg.Labels(), s.cfg.TakesEngines(s.opts))
+	s.takes.Learn = s.cfg.Learn
+	go s.takes.Relearn() // the labels saved before this build learned from them
 	go s.countUndelivered()
 	s.menu().show()
 	if !g.Accessibility && !s.flag.noTap {
@@ -378,6 +393,9 @@ func (s *server) servePanel() net.Listener {
 	if s.ctrl != nil && s.refine != nil {
 		th.Step = s.refine.StepIn
 		th.Modes = func() takes.Modes { return takesModes(s.refine.Config()) }
+	}
+	if s.wechat != nil {
+		th.Chat = s.wechat.sideChat
 	}
 	bound := ln.Addr().String()
 	log.Printf("serve: the Takes page on http://%s/takes/, labels in %s", bound, s.cfg.Store.Labels)
@@ -519,6 +537,8 @@ func (s *server) menu() *meetMenu {
 		return voiceTake{ID: id, Recording: id != "", Elapsed: d, Stream: owner == session.OwnerStream}
 	}, func() int { return int(s.undelivered.Load()) }, s.listening)
 	m.release = s.releaseLineNow
+	m.wechat = s.wechat
+	m.side = s.side
 	return m
 }
 

@@ -229,7 +229,7 @@ func TestModeMenuListsPromptFiles(t *testing.T) {
 			}
 		}
 	}
-	if want := []string{"Fix Words Only", "Rewrite", "Translate", "meeting-notes"}; !slices.Equal(picks, want) {
+	if want := []string{"Fix Words Only", "Rewrite", "Concise", "Translate", "meeting-notes"}; !slices.Equal(picks, want) {
 		t.Fatalf("the modes offered are %q, want %q", picks, want)
 	}
 	if pick.kind != actSet || pick.key != "refine.mode" || pick.arg != `"meeting-notes"` {
