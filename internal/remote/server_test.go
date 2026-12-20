@@ -29,6 +29,8 @@ type fakeTakes struct {
 	n     int
 	calls []string
 	slow  time.Duration // Start takes this long, set before the server runs commands
+	// refining: the takes waiting on the model step, as State lists them
+	refining []string
 }
 
 func (f *fakeTakes) Start(via string) (string, error) {
@@ -58,6 +60,19 @@ func (f *fakeTakes) Cancel(via, take string) error {
 	return f.endLocked(take)
 }
 
+func (f *fakeTakes) Skip(via, take string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "skip "+via+" "+take)
+	for i, id := range f.refining {
+		if id == take {
+			f.refining = append(f.refining[:i:i], f.refining[i+1:]...)
+			return nil
+		}
+	}
+	return Refuse("not_refining", "这段没有在转译")
+}
+
 func (f *fakeTakes) endLocked(take string) error {
 	switch f.rec {
 	case "":
@@ -73,7 +88,10 @@ func (f *fakeTakes) State() State {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.rec != "" {
-		return State{Phase: "recording", Take: f.rec, Owner: f.owner}
+		return State{Phase: "recording", Take: f.rec, Owner: f.owner, Refining: f.refining}
+	}
+	if len(f.refining) > 0 {
+		return State{Phase: "transcribing", Owner: "mac", Refining: f.refining}
 	}
 	return State{Phase: "idle"}
 }
@@ -550,6 +568,46 @@ func TestStopNamesTake(t *testing.T) {
 	}
 }
 
+// The Mac's state lists the takes waiting on the model step; a keyboard
+// skip names one, and its state then lists it no more, under a newer seq.
+// A skip of a take that is not waiting — the step answered — is refused
+// not_refining, and a skip naming no take is malformed.
+func TestSkipNamesAWaitingTake(t *testing.T) {
+	s, f := up(t)
+	f.mu.Lock()
+	f.refining = []string{"take1", "take2"}
+	f.mu.Unlock()
+	c := paired(t, s)
+	m := end("k1", "skip", "", "take2")
+	m["via"] = "keyboard"
+	send(t, c, m)
+	r := recv(t, c, "reply")
+	st := r["state"].(map[string]any)
+	if r["ok"] != true || fmt.Sprint(st["refining"]) != "[take1]" {
+		t.Fatalf("skip of take2 %v", r)
+	}
+	m = end("k2", "skip", "", "take2")
+	m["via"] = "keyboard"
+	send(t, c, m)
+	if r := recv(t, c, "reply"); r["ok"] != false || r["code"] != "not_refining" {
+		t.Fatalf("second skip of take2 %v", r)
+	}
+	send(t, c, end("k3", "skip", "", ""))
+	if r := recv(t, c, "reply"); r["ok"] != false || r["code"] != "bad_request" {
+		t.Fatalf("skip naming no take %v", r)
+	}
+	if got, want := f.log(), "skip keyboard take2; skip keyboard take2"; got != want {
+		t.Fatalf("calls %q, want %q", got, want)
+	}
+	before := s.state().Seq
+	f.mu.Lock()
+	f.refining = nil
+	f.mu.Unlock()
+	if after := s.state(); after.Seq <= before || after.Refining != nil {
+		t.Fatalf("refining cleared: seq %d after %d, refining %v", after.Seq, before, after.Refining)
+	}
+}
+
 // A full Mac refuses a connection "busy" and closes with 1013, not 1008, so
 // the phone connects again; once a slot frees, its hello is answered. A
 // token refusal alone closes with 1008.
@@ -653,11 +711,13 @@ func cancelNamesItsOwner(t *testing.T, later bool) {
 		conn *websocket.Conn
 		via  string
 	}{{two, "keyboard"}, {two, "iphone"}, {two, "watch"}, {one, "iphone"}, {one, "watch"}} {
-		m := end(fmt.Sprintf("c%d", i), "cancel", "", "take1")
-		m["via"] = c.via
-		send(t, c.conn, m)
-		if r := recv(t, c.conn, "reply"); r["ok"] != false || r["code"] != "other_take" || r["reason"] != ReasonStreamTake() {
-			t.Fatalf("cancel %d via %s: %v", i, c.via, r)
+		for _, action := range []string{"cancel", "skip"} {
+			m := end(fmt.Sprintf("%s%d", action, i), action, "", "take1")
+			m["via"] = c.via
+			send(t, c.conn, m)
+			if r := recv(t, c.conn, "reply"); r["ok"] != false || r["code"] != "other_take" || r["reason"] != ReasonStreamTake() {
+				t.Fatalf("%s %d via %s: %v", action, i, c.via, r)
+			}
 		}
 	}
 	if got := f.log(); got != "start keyboard" {

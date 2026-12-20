@@ -220,8 +220,9 @@ type Controller struct {
 	// ready: nil when the model step is off for this take, else its step.
 	// While the call runs the take waits, with no time limit, and the view
 	// says so (View.Refining); Cancel ends the wait and the take ends
-	// cancelled. A call with no answer to use holds the take. The take's
-	// .txt keeps the text before the step.
+	// cancelled; SkipFrom ends it and the take goes out as recognised. A
+	// call with no answer to use holds the take. The take's .txt keeps the
+	// text before the step.
 	Refine func() *RefineStep
 	// Warm, when set, is called on its own goroutine as each take starts:
 	// it opens what the take's end will use, the model step's connection.
@@ -289,6 +290,7 @@ type Controller struct {
 	owner    string        // the owner OnState last saw with state (Published)
 	keys     State         // the key phase OnState last saw (KeyPhase)
 	waits    bool          // what OnState last saw of Waiting
+	refining string        // what OnState last saw of Refining, joined
 	rec      *take         // the recording take
 	finished []*take       // stopped, not yet delivered, oldest first; cancelled ones too
 	last     chan struct{} // closed when the newest take is done delivering
@@ -432,6 +434,7 @@ type take struct {
 	refining    bool   // the take waits on the model step's call (View.Refining)
 	heard       string // the text that call works on
 	unrefine    func() // cancels that call; nil when the take does not wait on one
+	skipped     bool   // SkipFrom: the call is dropped and the take goes out as recognised
 	cancelled   bool   // Esc: transcribed and kept as cancelled, never delivered
 	stopAt      time.Time
 	why         string // non-empty when the stream ended on its own
@@ -661,6 +664,9 @@ type published struct {
 	owner string // the owner of the take that defines phase; "" when idle
 	keys  State  // the phase of the Mac's own takes (KeyPhase)
 	waits bool   // Waiting
+	// refining: the takes waiting on the model step's call that a skip may
+	// still end (Refining), oldest first
+	refining []string
 }
 
 func (c *Controller) published() published {
@@ -696,6 +702,12 @@ func (c *Controller) KeyPhase() State { return c.published().keys }
 // KeyPhase it never waits for the controller's mutex, and OnState runs after
 // it is stored.
 func (c *Controller) Waiting() bool { return c.published().waits }
+
+// Refining is the takes waiting on the model step's call that SkipFrom may
+// still end, oldest first: a cancelled or skipped take is not one. Like
+// Published it never waits for the controller's mutex, and OnState runs
+// after it changes.
+func (c *Controller) Refining() []string { return c.published().refining }
 
 // Recording reports the recording take's id and how long it has recorded,
 // or ok false. It never waits for the controller's mutex.
@@ -833,7 +845,7 @@ func (c *Controller) waitingLocked(via, id string) *take {
 	}
 	for i := len(c.finished) - 1; i >= 0; i-- {
 		t := c.finished[i]
-		if t.refining && !t.cancelled && mayEnd(t, via, true) && (id == "" || filepath.Base(t.base) == id) {
+		if t.refining && !t.cancelled && !t.skipped && mayEnd(t, via, true) && (id == "" || filepath.Base(t.base) == id) {
 			return t
 		}
 	}
@@ -858,6 +870,41 @@ func (c *Controller) cancelWaitingLocked(via, id string) bool {
 	log.Printf("session: cancelled %s%s while it waited on the model", filepath.Base(t.base), fromVia(via))
 	c.updateLocked()
 	return true
+}
+
+// SkipFrom ends the model step's wait of take id from via, keeping the
+// take: its call is dropped and the take goes to its target as recognised,
+// as if the step were off; its refine line says why "skipped". It reports
+// false when it ended nothing: id is not waiting on the call — it answered
+// already, or the take was cancelled or skipped — and then nothing changes.
+// A take a phone streams is skipped only from the keyboard, as it is
+// cancelled.
+func (c *Controller) SkipFrom(via, id string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if id == "" {
+		return false
+	}
+	var t *take
+	for _, o := range c.finished {
+		if filepath.Base(o.base) == id && o.refining && !o.cancelled && !o.skipped && mayEnd(o, via, true) {
+			t = o
+		}
+	}
+	if t == nil {
+		return false
+	}
+	t.skipped = true
+	t.unrefine()
+	log.Printf("session: skipped the model step of %s%s", id, fromVia(via))
+	c.updateLocked()
+	return true
+}
+
+// MsgRefineSkipped is the flash of a take that went out as recognised
+// because its model step was skipped.
+func MsgRefineSkipped() string {
+	return l10n.T("已跳过转译 · 按识别原文发出", "Model step skipped · sent as recognised")
 }
 
 // fromVia is a log line's note of where a stop came from.
@@ -1665,7 +1712,12 @@ func (c *Controller) finish(r *take, total int) {
 			refined, ev := c.refine(r, step, in)
 			c.mu.Lock()
 			cancelled = r.cancelled
+			// A skip that crossed the answer changes nothing: the answer is used.
+			skipped := r.skipped && (ev == nil || ev.Why != "")
 			c.mu.Unlock()
+			if skipped && ev != nil && ev.Why == refine.WhyCancelled {
+				ev.Why = refine.WhySkipped
+			}
 			if ev != nil {
 				refined, sent = agentCopy(in.Target, text, refined, ev)
 				c.Record(r.base, *ev)
@@ -1679,6 +1731,9 @@ func (c *Controller) finish(r *take, total int) {
 				} else {
 					c.UI.Flash(c.cancelledMsg(samplesDuration(total)))
 				}
+			case skipped:
+				// The step was skipped: the take goes out as recognised.
+				note = MsgRefineSkipped()
 			case ev != nil && ev.Why == refine.WhyOffline:
 				// The network did not carry the call: the take goes out as
 				// recognised, and the overlay says so once it is out.
@@ -2332,7 +2387,13 @@ func (c *Controller) updateLocked() {
 	}
 	esc := c.waitingLocked("", "") // the take Esc cancels
 	waits := esc != nil
-	p := &published{takes: c.rec != nil || len(c.finished) > 0, phase: st, owner: owner, keys: keys, waits: waits}
+	var refining []string
+	for _, t := range live {
+		if t.refining && !t.skipped {
+			refining = append(refining, filepath.Base(t.base))
+		}
+	}
+	p := &published{takes: c.rec != nil || len(c.finished) > 0, phase: st, owner: owner, keys: keys, waits: waits, refining: refining}
 	if c.rec != nil {
 		p.id, p.recAt = filepath.Base(c.rec.base), c.rec.recAt
 	}
@@ -2342,8 +2403,8 @@ func (c *Controller) updateLocked() {
 	} else {
 		c.poke()
 	}
-	if st != c.state || owner != c.owner || keys != c.keys || waits != c.waits {
-		c.state, c.owner, c.keys, c.waits = st, owner, keys, waits
+	if joined := strings.Join(refining, " "); st != c.state || owner != c.owner || keys != c.keys || waits != c.waits || joined != c.refining {
+		c.state, c.owner, c.keys, c.waits, c.refining = st, owner, keys, waits, joined
 		if c.OnState != nil {
 			c.OnState(st)
 		}

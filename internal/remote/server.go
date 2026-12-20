@@ -45,7 +45,8 @@ const (
 )
 
 // State is the Mac's state as a phone sees it. Epoch and Seq are the
-// server's: Epoch names this process, Seq the version of (Phase, Take, Owner).
+// server's: Epoch names this process, Seq the version of (Phase, Take, Owner,
+// Refining).
 type State struct {
 	Phase     string `json:"phase"` // idle, recording, transcribing, delivering
 	Take      string `json:"take"`  // the recording take's id, "" when none records
@@ -57,6 +58,9 @@ type State struct {
 	// streams it). The recording take's; with none recording, "mac" while a
 	// Mac take is on its way, else "stream"; omitted when idle.
 	Owner string `json:"owner,omitempty"`
+	// Refining is the takes waiting on the model step's call that a skip
+	// may end, oldest first; omitted when none waits and by an older Mac.
+	Refining []string `json:"refining,omitempty"`
 }
 
 // Recent is one of the last takes as hello and reply carry them: Final is
@@ -70,12 +74,15 @@ type Recent struct {
 
 // Takes is what the server drives on this Mac. via is "iphone", "watch" or "keyboard";
 // take is the id of the take a stop or cancel ends, and one that is not the
-// recording take is refused with code "other_take". A refused command
+// recording take is refused with code "other_take". Skip ends the model
+// step's wait of take, which then goes out as recognised; a take not
+// waiting on it is refused with code "not_refining". A refused command
 // returns a *Refusal; any other error is reported as it is.
 type Takes interface {
 	Start(via string) (take string, err error)
 	Stop(via, take string, send bool) error
 	Cancel(via, take string) error
+	Skip(via, take string) error
 	State() State
 }
 
@@ -150,6 +157,7 @@ type Server struct {
 	lastPhase string
 	lastTake  string
 	lastOwner string
+	lastRef   string // Refining, joined
 
 	relay    atomic.Pointer[relaySide] // nil while the relay is off
 	relayWhy atomic.Pointer[string]    // why the relay [remote.relay] turns on is not running
@@ -307,15 +315,16 @@ func (s *Server) pairWindowLocked() *pairWindow {
 }
 
 // state is the Mac's state now, with this process's epoch and the version
-// of (phase, take): bumped whenever a read finds them changed. Reads are
+// of (phase, take, owner, refining): bumped whenever a read finds them changed. Reads are
 // serialized, so a later read never carries a lower seq.
 func (s *Server) state() State {
 	s.stMu.Lock()
 	defer s.stMu.Unlock()
 	st := s.cfg.Takes.State()
-	if s.seq == 0 || st.Phase != s.lastPhase || st.Take != s.lastTake || st.Owner != s.lastOwner {
+	ref := strings.Join(st.Refining, " ")
+	if s.seq == 0 || st.Phase != s.lastPhase || st.Take != s.lastTake || st.Owner != s.lastOwner || ref != s.lastRef {
 		s.seq++
-		s.lastPhase, s.lastTake, s.lastOwner = st.Phase, st.Take, st.Owner
+		s.lastPhase, s.lastTake, s.lastOwner, s.lastRef = st.Phase, st.Take, st.Owner, ref
 	}
 	st.Epoch, st.Seq = s.epoch, s.seq
 	return st
@@ -914,6 +923,15 @@ func (s *Server) actFor(c *conn, m inMsg) error {
 			return Refuse("other_take", ReasonStreamTake())
 		}
 		return s.cfg.Takes.Cancel(via, m.Take)
+	case "skip":
+		if m.Take == "" {
+			return Refuse("bad_request", reasonNoTake())
+		}
+		// A keyboard-stream take's wait is skipped by whoever may cancel it.
+		if owner := s.streamOwner(m.Take); owner != nil && (via != "keyboard" || !samePhone(owner, c)) {
+			return Refuse("other_take", ReasonStreamTake())
+		}
+		return s.cfg.Takes.Skip(via, m.Take)
 	case "state":
 		return nil
 	}

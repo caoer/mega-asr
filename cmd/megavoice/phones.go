@@ -19,7 +19,9 @@ type phoneCtrl interface {
 	StopFrom(via, id string) bool
 	SendFrom(via, id string) bool
 	CancelFrom(via, id string) bool
+	SkipFrom(via, id string) bool
 	Published() (phase session.State, id string, elapsed time.Duration, owner string)
+	Refining() []string
 }
 
 // phoneTakes is remote.Takes over the controller: commands that name the
@@ -130,6 +132,15 @@ func (p phoneTakes) Cancel(via, take string) error {
 	return nil
 }
 
+// Skip ends the model step's wait of take: it goes out as recognised. A
+// take that is not waiting (the step answered) is refused not_refining.
+func (p phoneTakes) Skip(via, take string) error {
+	if !p.ctrl.SkipFrom(via, take) {
+		return remote.Refuse("not_refining", l10n.T("这段已不在转译，没有跳过", "That take isn't waiting on the model step; nothing was skipped"))
+	}
+	return nil
+}
+
 // notThat says why a stop or cancel of take ended nothing: no take records,
 // another one does (the phone pressed on a state the Mac has left), or it is
 // a phone keyboard's stream take, which only that keyboard ends.
@@ -148,7 +159,7 @@ func (p phoneTakes) notThat(take string) error {
 // and owner always agree.
 func (p phoneTakes) State() remote.State {
 	phase, id, d, owner := p.ctrl.Published()
-	return remote.State{Phase: phase.String(), Take: id, ElapsedMS: d.Milliseconds(), Owner: owner}
+	return remote.State{Phase: phase.String(), Take: id, ElapsedMS: d.Milliseconds(), Owner: owner, Refining: p.ctrl.Refining()}
 }
 
 // recentTakes is the last n takes of the store at dir as a hello or a reply

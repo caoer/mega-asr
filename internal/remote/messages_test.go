@@ -42,6 +42,11 @@ func makeMessageVectors() []messageVector {
 		{"state recording mac", stateMsg{Type: "state", State: st("recording", "20261020-101800", 1500, 4, "mac")}},
 		{"state recording stream", stateMsg{Type: "state", State: st("recording", take, 1500, 5, "stream")}},
 		{"state transcribing", stateMsg{Type: "state", State: st("transcribing", "", 0, 6, "stream")}},
+		{"state refining", stateMsg{Type: "state", State: func() State {
+			r := st("transcribing", "", 0, 7, "mac")
+			r.Refining = []string{"20261020-101800", take}
+			return r
+		}()}},
 		{"take", takeMsg{Type: "take", Take: take, Final: "undelivered", Why: "deliver_failed"}},
 		{"text", textMsg{Type: "text", Take: take, Text: "你好，\"Mega\" \\ <Voice>"}},
 	}

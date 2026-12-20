@@ -29,6 +29,10 @@
       "text": "{\"type\":\"state\",\"state\":{\"phase\":\"transcribing\",\"take\":\"\",\"elapsed_ms\":0,\"epoch\":\"AAECAwQFBgc\",\"seq\":6,\"owner\":\"stream\"},\"now_ms\":1770000000123}"
     },
     {
+      "name": "state refining",
+      "text": "{\"type\":\"state\",\"state\":{\"phase\":\"transcribing\",\"take\":\"\",\"elapsed_ms\":0,\"epoch\":\"AAECAwQFBgc\",\"seq\":7,\"owner\":\"mac\",\"refining\":[\"20261020-101800\",\"20261020-101500\"]},\"now_ms\":1770000000123}"
+    },
+    {
       "name": "take",
       "text": "{\"type\":\"take\",\"take\":\"20261020-101500\",\"final\":\"undelivered\",\"why\":\"deliver_failed\",\"now_ms\":1770000000123}"
     },

@@ -133,6 +133,7 @@ func (e *HTTPError) Error() string { return fmt.Sprintf("status %d: %s", e.Statu
 // Why a step gave no answer to apply (Result.Why).
 const (
 	WhyCancelled = "cancelled" // the caller cancelled the call
+	WhySkipped   = "skipped"   // the caller dropped the call to deliver the text as recognised
 	WhyHTTP      = "http"      // a status other than 200
 	WhyRefusal   = "refusal"   // the model declined
 	WhyParse     = "parse"     // the answer is not the edit list or the text asked for

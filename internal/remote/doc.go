@@ -1,6 +1,6 @@
 // Package remote lets a paired iPhone drive this Mac's takes: start one,
-// stop it to paste, stop it to paste and press Return, cancel it, and see
-// the Mac's state. The watch reaches it through the phone.
+// stop it to paste, stop it to paste and press Return, cancel it, skip its
+// model step, and see the Mac's state. The watch reaches it through the phone.
 //
 // # Discovery
 //
@@ -61,7 +61,7 @@
 // connection that sends neither within HelloWait is closed. After a hello or
 // a pairing, the phone sends commands:
 //
-//	{"type":"cmd","id":"<unique>","action":"start|stop|cancel|state",
+//	{"type":"cmd","id":"<unique>","action":"start|stop|cancel|skip|state",
 //	 "end":"paste|send","via":"iphone|watch|keyboard","take":"<id>","sent_at":<unix ms>}
 //
 // In Mac mode, via="keyboard" identifies start, stop and cancel from the
@@ -81,7 +81,11 @@
 // the State's take the phone pressed on, and are refused with "not_recording"
 // when no take records and "other_take" when another one does: a stop sent
 // again after a dropped connection, or raced by the Mac's own key or another
-// phone, never ends a take it was not meant for. state only answers. A repeated id gets the first
+// phone, never ends a take it was not meant for. skip names a take waiting
+// on the model step (State.refining): its call is dropped and the take goes
+// to its target as recognised, as if the step were off. A take that is not
+// waiting — the step answered, or it was cancelled or skipped — is refused
+// with "not_refining" and nothing changes. state only answers. A repeated id gets the first
 // answer again, with the current state, and acts no second time. reason is
 // Chinese, for the phone to show as it is.
 //
@@ -92,11 +96,13 @@
 //
 // State is {"phase":"idle|recording|transcribing|delivering","take":"<id of
 // the recording take, or empty>","elapsed_ms":<how long it has recorded>,
-// "owner":"mac|stream"}. owner is who started the take that defines the
+// "owner":"mac|stream","refining":["<id>",…]}. owner is who started the take that defines the
 // phase: "mac" for the Mac's own input, whoever asked for it, "stream" for a
 // take a phone keyboard streams. It is the recording take's; with none
 // recording, "mac" while a take of the Mac's own is on its way, else
-// "stream". It is omitted when idle and by an older Mac.
+// "stream". It is omitted when idle and by an older Mac. refining lists the
+// takes waiting on the model step that skip may end, oldest first; it is
+// omitted when none waits and by an older Mac.
 // final is one of sent, pasted, cancelled, empty, undelivered; why says why
 // a take is undelivered. No text of a Mac-input take goes to the phone.
 //
@@ -123,7 +129,7 @@
 // A cancel of a keyboard-stream take reaches it only via "keyboard" from the
 // phone that streams it, on the originating session or a later one of the
 // same phone (a phone that lost its connection cancels from the next); any
-// other is refused with other_take. The Mac's own Return, Esc, tap key, menu
+// other is refused with other_take. A skip of one follows the same rule. The Mac's own Return, Esc, tap key, menu
 // and control socket leave it recording; its quit and restart stop it.
 // The last flag also closes the source. A 300 ms pre-roll spans three records.
 //
@@ -140,7 +146,7 @@
 // Version 2 fields ride every path (relay/PROTOCOL.md § 8): every message
 // the Mac sends carries now_ms, its clock in unix ms; State carries epoch
 // (8 random bytes per Mac process, compared for equality) and seq (the
-// version of phase, take and owner); hello and every reply carry recent, the last
+// version of phase, take, owner and refining); hello and every reply carry recent, the last
 // 3 takes as {take, final, why, at_ms}, final "" while a take is open. A
 // state command is answered and not remembered.
 //

@@ -20,6 +20,7 @@ type fakePhoneCtrl struct {
 	ok       bool
 	rec      string // the recording take; "" when none records
 	owner    string // its owner
+	refining []string
 	calls    []string
 }
 
@@ -39,6 +40,11 @@ func (f *fakePhoneCtrl) CancelFrom(via, id string) bool {
 	f.calls = append(f.calls, "cancel "+via+" "+id)
 	return f.ok
 }
+func (f *fakePhoneCtrl) SkipFrom(via, id string) bool {
+	f.calls = append(f.calls, "skip "+via+" "+id)
+	return f.ok
+}
+func (f *fakePhoneCtrl) Refining() []string { return f.refining }
 func (f *fakePhoneCtrl) Published() (session.State, string, time.Duration, string) {
 	if f.rec == "" {
 		return session.Idle, "", 0, ""
@@ -119,6 +125,27 @@ func TestPhoneTakes(t *testing.T) {
 	n := len(f.calls)
 	if c := refusalCode(func() error { _, err := p.Start("iphone"); return err }()); c != "exiting" || len(f.calls) != n {
 		t.Fatalf("start while exiting: %s, calls %q", c, f.calls[n:])
+	}
+}
+
+// A skip reaches the controller by take; one the controller finds not
+// waiting on the model step is refused not_refining. State lists the takes
+// that wait.
+func TestPhoneTakesSkip(t *testing.T) {
+	f := &fakePhoneCtrl{ok: true, refining: []string{"20200101-120000"}}
+	p := phoneTakes{ctrl: f}
+	if err := p.Skip("keyboard", "20200101-120000"); err != nil {
+		t.Fatal(err)
+	}
+	if st := p.State(); len(st.Refining) != 1 || st.Refining[0] != "20200101-120000" {
+		t.Fatalf("state %+v", st)
+	}
+	f.ok = false
+	if c := refusalCode(p.Skip("keyboard", "20200101-120000")); c != "not_refining" {
+		t.Fatalf("skip of a take not waiting: %s", c)
+	}
+	if got := strings.Join(f.calls, "; "); got != "skip keyboard 20200101-120000; skip keyboard 20200101-120000" {
+		t.Fatalf("calls %q", got)
 	}
 }
 
