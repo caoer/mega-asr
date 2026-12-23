@@ -75,12 +75,26 @@ func TestCorrectionsApply(t *testing.T) {
 		{"拿kuai挂", "拿快挂"},
 		{"akuai挂", "akuai挂"},
 		{"一袋镁分", "一袋镁粉"},
-		// Zh needs Han before or after, spaces skipped
+		// Zh needs Han or unambiguous CJK punctuation before or after, spaces skipped
 		{"快show绳", "快收绳"},
 		{"show  一点", "收  一点"},
 		{"show us the topo", "show us the topo"},
 		{"the show wall, 再 show", "the show wall, 再 收"},
 		{"showing 岩点", "showing 岩点"},
+		{"GriGri、show 6.3", "GriGri、收 6.3"},
+		{"，show", "，收"},
+		{"， show", "， 收"},
+		{"show，next", "收，next"},
+		{"show。", "收。"},
+		{"show 。", "收 。"},
+		{"6.3 show、next", "6.3 收、next"},
+		{"「show」", "「收」"},
+		{"（show）", "（收）"},
+		{"show？", "收？"},
+		{"show, next", "show, next"},
+		{"(show)", "(show)"},
+		{"“show”", "“show”"},
+		{"show…", "show…"},
 	} {
 		if got := c.Apply(tc.in); got != tc.want {
 			t.Errorf("Apply(%q) = %q, want %q", tc.in, got, tc.want)

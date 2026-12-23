@@ -22,8 +22,9 @@ const zhPrefix = "zh:"
 // upper-case letter matches only as written. A Latin letter or digit at
 // either end of the mishearing matches only at a word boundary, and Chinese
 // text beside it counts as one. A Zh rule fires only where the nearest
-// non-space character on one side is Chinese, which suits a mishearing that
-// is also an ordinary English word.
+// non-space character on one side is a Chinese character or unambiguous
+// CJK/full-width punctuation, which suits a mishearing that is also an
+// ordinary English word.
 type Rule struct {
 	From, To string
 	Zh       bool
@@ -131,13 +132,25 @@ func (r Rule) apply(s string) string {
 }
 
 // hanBeside reports whether the nearest non-space character before i or
-// after j is a Chinese character.
+// after j is a Chinese character or unambiguous CJK/full-width punctuation.
 func hanBeside(s string, i, j int) bool {
 	before := strings.TrimRightFunc(s[:i], unicode.IsSpace)
 	after := strings.TrimLeftFunc(s[j:], unicode.IsSpace)
 	r1, _ := utf8.DecodeLastRuneInString(before)
 	r2, _ := utf8.DecodeRuneInString(after)
-	return unicode.Is(unicode.Han, r1) || unicode.Is(unicode.Han, r2)
+	return isZhContext(r1) || isZhContext(r2)
+}
+
+func isZhContext(r rune) bool {
+	if unicode.Is(unicode.Han, r) {
+		return true
+	}
+	switch r {
+	case '、', '。', '〈', '〉', '《', '》', '「', '」', '『', '』', '【', '】',
+		'！', '（', '）', '，', '：', '；', '？':
+		return true
+	}
+	return false
 }
 
 // CorrectionsFile is CorrectionsFiles over the one path.
