@@ -67,14 +67,17 @@ type Match struct {
 // Take is one take whole, for the detail.
 type Take struct {
 	Row
-	Text    *string          `json:"text"` // .txt; null: not transcribed
-	Raw     *string          `json:"raw"`  // .raw.txt
-	Answers []Answer         `json:"answers"`
-	Events  []store.Event    `json:"events"`
-	Input   *audio.TakeInput `json:"input"`
-	Files   []string         `json:"files"`
-	Track   string           `json:"track"` // main or backup: the WAV the text came from, which the player plays
-	Label   *compare.Row     `json:"label"` // the take's label: its last row in the label file; null: none, or cleared
+	Text *string `json:"text"` // .txt; null: not transcribed
+	Raw  *string `json:"raw"`  // .raw.txt
+	// Prerefine is the text before the model step on a take it changed
+	// (store.Prerefine); empty otherwise.
+	Prerefine string           `json:"prerefine,omitempty"`
+	Answers   []Answer         `json:"answers"`
+	Events    []store.Event    `json:"events"`
+	Input     *audio.TakeInput `json:"input"`
+	Files     []string         `json:"files"`
+	Track     string           `json:"track"` // main or backup: the WAV the text came from, which the player plays
+	Label     *compare.Row     `json:"label"` // the take's label: its last row in the label file; null: none, or cleared
 }
 
 // Answer is one engine's text for a take: from its compare record, or a
@@ -627,6 +630,8 @@ func read(dir, id string) (Take, []text) {
 			add(name, r.Raw)
 		}
 	}
+	t.Prerefine = store.Prerefine(evs)
+	add("prerefine", t.Prerefine)
 	for _, e := range evs {
 		switch e.Ev {
 		case "retranscribe":

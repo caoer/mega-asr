@@ -49,7 +49,10 @@ const atLayout = "2006-01-02T15:04:05.000Z07:00"
 //	              <context> as sent. screen: the screen source (Screen).
 //	              A run again from the takes page adds via page, n (the
 //	              line's place among the take's refine lines) and text (the
-//	              model's text, when the call gave one to use)
+//	              model's text, when the call gave one to use). The phone's
+//	              line (ios/) carries raw, the text the step was given, and
+//	              text, the text it made, on every answer, and its .txt keeps
+//	              the text after the step (Prerefine reads the text before it)
 //	deliver       n, via auto/hotkey/page/cli, caller, target, ok, err, chars,
 //	              submit none/ok/err, source delivered/raw/model/<engine>/retranscription <n>;
 //	              text only when it differs from .txt; at is when the text
@@ -57,6 +60,12 @@ const atLayout = "2006-01-02T15:04:05.000Z07:00"
 //	received      n (the deliver line read back), received whole/short/unknown,
 //	              why: the target read back after that delivery, recorded only
 //	recover       a start found the take without a final state
+//	choice        kind pick, via keyboard/copy, source prerefine (the text before
+//	              the model step, Prerefine) or delivered, text, chars: the user
+//	              picked one of a refined take's two texts (phone); not a delivery
+//	label         kind raw/refined/custom (the label's picked), source
+//	              click/typed/cleared, text (its ref), note: the take was
+//	              labelled; the row itself is in labels.jsonl (phone)
 //	retranscribe  n, engine, model, raw, text, latency_ms, err, audio main/backup
 //	seen          the take was opened on the page
 //	dismiss       the user dismissed the undelivered take: it no longer counts
@@ -104,6 +113,8 @@ type Event struct {
 	Source   string  `json:"source,omitempty"`
 	Text     string  `json:"text,omitempty"`
 	Raw      string  `json:"raw,omitempty"`
+	// Note is a label line's short note.
+	Note string `json:"note,omitempty"`
 
 	Names []NameEdit `json:"names,omitempty"`
 
@@ -603,4 +614,24 @@ func NameTime(name string) (time.Time, bool) {
 	}
 	t, err := time.ParseInLocation("20060102-150405", name[:15], time.Local)
 	return t, err == nil
+}
+
+// Prerefine is the text the model step was given on its last answer since the
+// take's last recover line, when that answer changed it: a phone refine line
+// carries raw (the text given) and text (the text made). Empty otherwise.
+func Prerefine(evs []Event) string {
+	for i := len(evs) - 1; i >= 0; i-- {
+		switch evs[i].Ev {
+		case "recover":
+			return ""
+		case "refine":
+			e := evs[i]
+			before, after := strings.TrimSpace(e.Raw), strings.TrimSpace(e.Text)
+			if e.Why != "" || before == "" || after == "" || before == after {
+				return ""
+			}
+			return before
+		}
+	}
+	return ""
 }

@@ -89,7 +89,15 @@ var namesURL = names.URL
 // NamesGate is the dictation names gate of [names] (NamesConfig).
 func (c Config) NamesGate() names.Gate {
 	n := c.Names
-	return names.Gate{People: n.People, Key: n.Key, Jev: names.Jev{URL: namesURL, Model: names.Model},
+	u := n.URL
+	if u == "" || u == names.URL {
+		u = namesURL
+	}
+	m := n.Model
+	if m == "" {
+		m = names.Model
+	}
+	return names.Gate{People: n.People, Key: n.Key, Jev: names.Jev{URL: u, Model: m},
 		Threshold: n.Threshold, Timeout: time.Duration(n.Timeout)}
 }
 

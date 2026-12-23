@@ -27,6 +27,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"github.com/caoer/mega-asr/internal/audio"
+	"github.com/caoer/mega-asr/internal/names"
 	"github.com/caoer/mega-asr/internal/refine"
 	"github.com/caoer/mega-asr/internal/relay/auth"
 )
@@ -286,6 +287,8 @@ type PostConfig struct {
 // judged by Jev, and the delivered text carries the names it accepts.
 type NamesConfig struct {
 	On        bool     `toml:"on"`
+	URL       string   `toml:"url"`       // System One endpoint (default https://api.typesafe.ai/v1/systemone)
+	Model     string   `toml:"model"`     // Jev model id (default jev-1.13.0)
 	People    string   `toml:"people"`    // people.json, the names pull's index snapshot; read at each take
 	KeyFile   string   `toml:"key_file"`  // the file holding the TypeSafe key
 	KeyVar    string   `toml:"key_var"`   // the KEY=value line in key_file that holds it; "" when the file is the key alone
@@ -575,7 +578,7 @@ func Default() Config {
 		}, OpenAI: OpenAIConfig{BaseURL: "https://api.openai.com", Model: "gpt-transcribe", Language: "zh",
 			KeyFile: filepath.Join(ConfigDir(), "openai.key"), Hotwords: true}},
 		Postprocess: PostConfig{JoinWords: []string{}},
-		Names: NamesConfig{On: true, People: filepath.Join(ConfigDir(), "people.json"),
+		Names: NamesConfig{On: true, URL: names.URL, Model: names.Model, People: filepath.Join(ConfigDir(), "people.json"),
 			KeyFile: filepath.Join(ConfigDir(), "typesafe.key"), Threshold: 0.5, Timeout: MS(1500)},
 		Refine: RefineConfig{Mode: "fix-words", Model: "claude-haiku-5-5", Effort: "low",
 			AgentCopy: "refined", Context: RefineContextConfig{Screen: "off", Exclude: slices.Clone(ScreenExclude)}, Providers: map[string]RefineProviderConfig{}},
@@ -837,6 +840,12 @@ func (c Config) validate() []string {
 		if _, err := o.Key(); err != nil {
 			bad("asr.openai.key_file", "%v", err)
 		}
+	}
+	if u, err := url.Parse(c.Names.URL); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		bad("names.url", "%q is not an http(s) URL", c.Names.URL)
+	}
+	if c.Names.Model == "" {
+		bad("names.model", "empty")
 	}
 	if t := c.Names.Threshold; t <= 0 || t > 1 {
 		bad("names.threshold", "%v is outside (0, 1]", t)

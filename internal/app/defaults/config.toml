@@ -90,6 +90,8 @@
 [names]
 # on = true                  # the dictation names gate: a take with a span that sounds the same as a listed
 #                            # person's name is judged by Jev, and the delivered text carries the names it accepts
+# url = "https://api.typesafe.ai/v1/systemone"   # System One endpoint, or a gateway's route for that API
+# model = "jev-1.13.0"       # Jev model id
 # people = "~/.config/megavoice/people.json"   # the names pull's people index, read at each take
 # key_file = "~/.config/megavoice/typesafe.key"   # the file holding the TypeSafe key (the key never goes in this file)
 # key_var = ""               # the KEY=value line in key_file that holds it; "" when the file is the key alone

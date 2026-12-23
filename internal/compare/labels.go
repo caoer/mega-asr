@@ -39,7 +39,13 @@ type Row struct {
 	// Correct are the engines whose text is the ref, ignoring spacing,
 	// punctuation and case, the clicked ones first; "delivered" names the
 	// delivered text of a take without a compare record.
-	Correct     []string  `json:"correct,omitempty"`
+	Correct []string `json:"correct,omitempty"`
+	// Prerefine is the take's text before the model step, when the step
+	// changed it (store.Prerefine); "raw" in Correct names it.
+	Prerefine string `json:"prerefine,omitempty"`
+	// Picked says which of a refined take's two texts the label holds right:
+	// raw (Prerefine), refined (the delivered text) or custom (neither).
+	Picked      string    `json:"picked,omitempty"`
 	LabelSource string    `json:"label_source,omitempty"` // click, typed or cleared
 	LabeledAt   time.Time `json:"labeled_at"`
 }
@@ -53,7 +59,13 @@ type Label struct {
 	Note    string   `json:"note"`
 	Correct []string `json:"correct"`
 	Clear   bool     `json:"clear"`
+	// Picked is "custom" when the label was opened as neither text being right.
+	Picked string `json:"picked,omitempty"`
 }
+
+// Prerefine names a refined take's text before the model step in Correct;
+// "prerefine" is read as the same.
+const Prerefine = "raw"
 
 // Label sources.
 const (
@@ -139,6 +151,19 @@ func (l *Labels) Save(dir string, in Label) (Row, error) {
 	} else if row.Delivered != "" {
 		answers[Delivered] = row.Delivered
 	}
+	if evs, _ := store.Read(filepath.Join(dir, id)); len(evs) > 0 {
+		if row.Prerefine = store.Prerefine(evs); row.Prerefine != "" {
+			answers[Prerefine] = row.Prerefine
+		}
+	}
+	correct := make([]string, len(in.Correct))
+	for i, name := range in.Correct {
+		correct[i] = name
+		if name == "prerefine" {
+			correct[i] = Prerefine
+		}
+	}
+	in.Correct = correct
 	switch {
 	case in.Clear:
 		row.LabelSource = ByClearing
@@ -165,9 +190,26 @@ func (l *Labels) Save(dir string, in Label) (Row, error) {
 		}
 		slices.Sort(names)
 		for _, name := range names {
+			// A click on one of a refined take's two texts never names the other.
+			if row.LabelSource == ByClick && row.Prerefine != "" && (name == Prerefine || name == Delivered) {
+				continue
+			}
 			if !slices.Contains(row.Correct, name) && same(answers[name], ref) {
 				row.Correct = append(row.Correct, name)
 			}
+		}
+	}
+	if row.Prerefine != "" && !in.Clear {
+		raw, delivered := slices.Contains(row.Correct, Prerefine), slices.Contains(row.Correct, Delivered)
+		switch {
+		case in.Picked == "custom" && row.LabelSource == ByTyping:
+			row.Picked, row.Correct = "custom", nil
+		case row.LabelSource == ByClick && row.Correct[0] == Prerefine, raw && !delivered:
+			row.Picked = "raw"
+		case row.LabelSource == ByClick && row.Correct[0] == Delivered, delivered && !raw:
+			row.Picked = "refined"
+		default:
+			row.Picked = "custom"
 		}
 	}
 	row.Ref, row.Lang, row.Note = ref, Lang(ref), note

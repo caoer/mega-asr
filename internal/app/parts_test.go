@@ -52,3 +52,24 @@ func TestRetranscribersNameWhatTheConfigRuns(t *testing.T) {
 		}
 	}
 }
+
+func TestNamesGateURLAndModel(t *testing.T) {
+	dir := isolate(t)
+	o := LoadOpts{Path: writeConfig(t, dir, "[names]\nurl = \"https://router.example/api/v1/systemone\"\nmodel = \"provider/jev-1.14\"\n")}
+	l, err := Load(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := l.NamesGate()
+	if g.Jev.URL != "https://router.example/api/v1/systemone" || g.Jev.Model != "provider/jev-1.14" {
+		t.Fatalf("NamesGate Jev = %+v, want configured url/model", g.Jev)
+	}
+	for _, bad := range []string{
+		"[names]\nurl = \"ftp://router.example/v1\"\n",
+		"[names]\nmodel = \"\"\n",
+	} {
+		if _, err := Load(LoadOpts{Path: writeConfig(t, dir, bad)}); err == nil {
+			t.Errorf("Load(%q) succeeded, want validation error", bad)
+		}
+	}
+}
