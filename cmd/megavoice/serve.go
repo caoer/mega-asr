@@ -27,6 +27,7 @@ import (
 	"github.com/caoer/mega-asr/internal/keypad"
 	"github.com/caoer/mega-asr/internal/l10n"
 	"github.com/caoer/mega-asr/internal/mac"
+	"github.com/caoer/mega-asr/internal/post"
 	"github.com/caoer/mega-asr/internal/refine"
 	"github.com/caoer/mega-asr/internal/relay/client"
 	"github.com/caoer/mega-asr/internal/remote"
@@ -449,6 +450,7 @@ func (s *server) startPhones() {
 			}
 			return doubaoKey(s.cfg.ASR.Doubao)
 		},
+		Vocabulary: macVocabulary,
 	})
 	if err != nil {
 		s.phonesWhy = l10n.T("iPhone 遥控起不来：", "iPhone Remote couldn't start: ") + err.Error()
@@ -515,6 +517,29 @@ func refineKey(r app.RefineConfig) (remote.ASRKey, error) {
 		return remote.ASRKey{}, err
 	}
 	return remote.ASRKey{Key: k, URL: p.BaseURL, ResourceID: r.Model}, nil
+}
+
+// macVocabulary assembles the Mac's merged hotwords and validated corrections
+// (base + .d/* in name order) for a paired phone's vocab request.
+func macVocabulary() (remote.Vocabulary, error) {
+	hw := asr.ReadHotwords(app.HotwordsFiles()...)
+	var hwb strings.Builder
+	for _, term := range hw {
+		hwb.WriteString(term)
+		hwb.WriteByte('\n')
+	}
+	rules := post.ReadRules(app.CorrectionsFiles()...)
+	var cb strings.Builder
+	for _, r := range rules {
+		if r.Zh {
+			cb.WriteString("zh:")
+		}
+		cb.WriteString(r.From)
+		cb.WriteByte('\t')
+		cb.WriteString(r.To)
+		cb.WriteByte('\n')
+	}
+	return remote.Vocabulary{Hotwords: hwb.String(), Corrections: cb.String()}, nil
 }
 
 // computerName is this Mac's name until Bonjour names the service.

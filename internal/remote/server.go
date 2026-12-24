@@ -2,11 +2,14 @@ package remote
 
 import (
 	"bytes"
+	"compress/flate"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -114,8 +117,15 @@ type Config struct {
 	// called at each request, so the key file is read then; nil answers
 	// every request with no_key.
 	ASRKey func(engine string) (ASRKey, error)
-	Logf   func(format string, a ...any) // nil is log.Printf
+	// Vocabulary reads the Mac's merged hotwords and corrections for a phone
+	// that asks (vocab): called at each request; nil answers with no_vocab.
+	Vocabulary func() (Vocabulary, error)
+	Logf       func(format string, a ...any) // nil is log.Printf
 }
+
+// Vocabulary is the Mac's merged hotwords and corrections as a paired phone
+// receives them.
+type Vocabulary struct{ Hotwords, Corrections string }
 
 // ASRKey is a cloud engine's key as a paired phone receives it: the plan
 // key, its endpoint and the resource it bills.
@@ -400,9 +410,10 @@ type (
 		Stream  string  `json:"stream,omitempty"`
 		Format  string  `json:"format,omitempty"`
 		LastSeq *uint32 `json:"last_seq,omitempty"`
-		Role    string  `json:"role,omitempty"`   // relay_key
-		Sig     string  `json:"sig,omitempty"`    // relay_key
-		Engine  string  `json:"engine,omitempty"` // asr_key
+		Role     string  `json:"role,omitempty"`      // relay_key
+		Sig      string  `json:"sig,omitempty"`       // relay_key
+		Engine   string  `json:"engine,omitempty"`    // asr_key
+		IfSHA256 string  `json:"if_sha256,omitempty"` // vocab
 	}
 	refusedMsg struct {
 		Type   string `json:"type"` // refused
@@ -465,6 +476,18 @@ type (
 		ResourceID string `json:"resource_id,omitempty"`
 		Code       string `json:"code,omitempty"`
 		Reason     string `json:"reason,omitempty"`
+	}
+	vocabMsg struct {
+		Type        string `json:"type"` // vocab
+		ID          string `json:"id"`
+		OK          bool   `json:"ok"`
+		SHA256      string `json:"sha256,omitempty"`
+		Unchanged   bool   `json:"unchanged,omitempty"`
+		Hotwords    string `json:"hotwords,omitempty"`
+		Corrections string `json:"corrections,omitempty"`
+		Deflate     string `json:"deflate,omitempty"`
+		Code        string `json:"code,omitempty"`
+		Reason      string `json:"reason,omitempty"`
 	}
 )
 
@@ -672,6 +695,8 @@ func (s *Server) loop(ctx context.Context, c *conn) {
 			s.queue(c, s.diagnostic(c, m))
 		case "asr_key":
 			s.queue(c, s.asrKey(c, m))
+		case "vocab":
+			s.queue(c, s.vocab(c, m))
 		default:
 			s.queue(c, s.reply(reply{Type: "reply", ID: m.ID, Code: "bad_request", Reason: l10n.T("不认识的消息：", "Unknown message: ") + m.Type}))
 		}
@@ -726,6 +751,76 @@ func (s *Server) asrKey(c *conn, m inMsg) any {
 	}
 	s.logf("remote: %s key sent to %q (%s)", m.Engine, c.name(), path)
 	return asrKeyMsg{Type: "asr_key", ID: m.ID, OK: true, Engine: m.Engine, Key: k.Key, URL: k.URL, ResourceID: k.ResourceID}
+}
+
+// vocab answers a phone session's vocab request with the Mac's merged hotwords
+// and corrections. Vocabulary text is never logged.
+func (s *Server) vocab(c *conn, m inMsg) any {
+	refuse := func(code, reason string) any {
+		return vocabMsg{Type: "vocab", ID: m.ID, Code: code, Reason: reason}
+	}
+	if m.ID == "" || len(m.ID) > 128 {
+		return refuse("bad_request", l10n.T("请求没有 id", "The request has no id"))
+	}
+	path := "direct"
+	if c.relay {
+		path = "relay"
+	}
+	if s.cfg.Vocabulary == nil {
+		return refuse("no_vocab", l10n.T("这台 Mac 不提供词表同步", "This Mac doesn't serve vocabulary"))
+	}
+	v, err := s.cfg.Vocabulary()
+	if err != nil {
+		s.logf("remote: vocab for %q (%s) refused: %v", c.name(), path, err)
+		return refuse("no_vocab", l10n.T("Mac 读不到词表：", "The Mac can't read its vocabulary: ")+err.Error())
+	}
+	sum := sha256.Sum256([]byte(v.Hotwords + "\x00" + v.Corrections))
+	digest := hex.EncodeToString(sum[:])
+	if m.IfSHA256 != "" && strings.EqualFold(m.IfSHA256, digest) {
+		return vocabMsg{Type: "vocab", ID: m.ID, OK: true, SHA256: digest, Unchanged: true}
+	}
+	plain := vocabMsg{
+		Type:        "vocab",
+		ID:          m.ID,
+		OK:          true,
+		SHA256:      digest,
+		Hotwords:    v.Hotwords,
+		Corrections: v.Corrections,
+	}
+	if len(encode(plain)) <= MaxTextMessage {
+		s.logf("remote: vocab sent to %q (%s, plain, sha256 %s)", c.name(), path, digest[:12])
+		return plain
+	}
+	raw, err := json.Marshal(struct {
+		Hotwords    string `json:"hotwords"`
+		Corrections string `json:"corrections"`
+	}{Hotwords: v.Hotwords, Corrections: v.Corrections})
+	if err != nil {
+		return refuse("no_vocab", err.Error())
+	}
+	var buf bytes.Buffer
+	w, err := flate.NewWriter(&buf, flate.BestCompression)
+	if err != nil {
+		return refuse("no_vocab", err.Error())
+	}
+	_, werr := w.Write(raw)
+	cerr := w.Close()
+	if werr != nil || cerr != nil {
+		return refuse("no_vocab", l10n.T("Mac 压缩词表失败", "The Mac couldn't compress its vocabulary"))
+	}
+	compressed := vocabMsg{
+		Type:    "vocab",
+		ID:      m.ID,
+		OK:      true,
+		SHA256:  digest,
+		Deflate: base64.StdEncoding.EncodeToString(buf.Bytes()),
+	}
+	if len(encode(compressed)) > MaxTextMessage {
+		s.logf("remote: vocab for %q (%s) refused: compressed %d > %d", c.name(), path, len(encode(compressed)), MaxTextMessage)
+		return refuse("too_large", l10n.T("Mac 词表太大，超过单条消息限制", "Mac vocabulary exceeds message size limit"))
+	}
+	s.logf("remote: vocab sent to %q (%s, deflate, sha256 %s)", c.name(), path, digest[:12])
+	return compressed
 }
 
 // greet answers a direct connection's first message: a pairing or a hello.

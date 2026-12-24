@@ -181,6 +181,22 @@
 // command replies remembered for repeated ids. A watch's one-shot request
 // cannot ask for it.
 //
+// # Vocabulary sync
+//
+// A phone session (direct after pair or hello, or relay) may ask for the Mac's
+// current merged vocabulary (hotwords.txt + hotwords.d/*.txt and
+// corrections.tsv + corrections.d/*.tsv), so a paired phone stays in step
+// without a cable copy:
+//
+//	{"type":"vocab","id":"<unique>","if_sha256":"<hex or omitted>"}
+//
+// When if_sha256 matches the Mac's current digest (SHA-256 of hotwords + "\x00" +
+// corrections), the Mac replies {"type":"vocab","id":"<id>","ok":true,"unchanged":true,"sha256":"<hex>"}.
+// Otherwise it replies with sha256 and either plain hotwords/corrections strings
+// or, when the plain JSON would exceed MaxTextMessage, a base64 raw-DEFLATE
+// (RFC 1951) payload of {"hotwords":…,"corrections":…} in deflate. Vocabulary
+// text is never logged. A watch's one-shot request cannot ask for it.
+//
 // # Relay
 //
 // With [remote.relay] on, the Mac also holds one link to its room on the
