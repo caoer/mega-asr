@@ -737,3 +737,39 @@ func TestKeptBackupFiles(t *testing.T) {
 		t.Fatalf("track %q, files %v; want main, ending in %v", tk.Track, tk.Files, want)
 	}
 }
+
+// A phone-refined take: its text before the model step is searchable as
+// prerefine, and a take without a .txt heads with what went out, not with it.
+func TestPrerefine(t *testing.T) {
+	dir := t.TempDir()
+	base := take(t, dir, "20200314-092653", "今天去公园", "今天去公园")
+	store.Append(base, store.Event{Ev: "refine", Raw: "今天去公司", Text: "今天去公园"})
+	partial := filepath.Join(dir, "20200314-093010")
+	if err := audio.SaveWAV(partial+".wav", make([]int16, audio.Rate)); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range []store.Event{
+		{Ev: "start", Trigger: "tap"},
+		{Ev: "refine", Raw: "明天去码头", Text: "明天去港口"},
+		{Ev: "deliver", N: 1, Via: "auto", OK: true, Text: "明天去港口"},
+	} {
+		if err := store.Append(partial, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	x := &Index{Dir: dir}
+	pg, err := x.List(Query{Q: "去公司", N: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pg.Takes) != 1 || pg.Takes[0].Match == nil || pg.Takes[0].Match.Source != "prerefine" {
+		t.Fatalf("search the text before the step: %+v", pg.Takes)
+	}
+	if tk, ok := x.Take("20200314-092653"); !ok || tk.Prerefine != "今天去公司" {
+		t.Errorf("take: %+v", tk)
+	}
+	pg, err = x.List(Query{Q: "码头", N: 50})
+	if err != nil || len(pg.Takes) != 1 || pg.Takes[0].Line != "明天去港口" {
+		t.Fatalf("partial take: %+v %v", pg.Takes, err)
+	}
+}

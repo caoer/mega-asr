@@ -630,8 +630,6 @@ func read(dir, id string) (Take, []text) {
 			add(name, r.Raw)
 		}
 	}
-	t.Prerefine = store.Prerefine(evs)
-	add("prerefine", t.Prerefine)
 	for _, e := range evs {
 		switch e.Ev {
 		case "retranscribe":
@@ -642,6 +640,9 @@ func read(dir, id string) (Take, []text) {
 			add(fmt.Sprintf("deliver %d", e.N), e.Text)
 		}
 	}
+	// After the delivered texts, so a take without a .txt heads with what went out.
+	t.Prerefine = store.Prerefine(evs)
+	add("prerefine", t.Prerefine)
 	if len(texts) > 0 {
 		line, _, _ := strings.Cut(texts[0].s, "\n")
 		if rs := []rune(line); len(rs) > 120 {

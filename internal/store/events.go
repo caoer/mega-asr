@@ -59,7 +59,9 @@ const atLayout = "2006-01-02T15:04:05.000Z07:00"
 //	              went out
 //	received      n (the deliver line read back), received whole/short/unknown,
 //	              why: the target read back after that delivery, recorded only
-//	recover       a start found the take without a final state
+//	recover       a start found the take without a final state; kind saved
+//	              when the phone reused the take's saved .txt instead of
+//	              decoding it again (Prerefine keeps the text before it)
 //	choice        kind pick, via keyboard/copy, source prerefine (the text before
 //	              the model step, Prerefine) or delivered, text, chars: the user
 //	              picked one of a refined take's two texts (phone); not a delivery
@@ -74,7 +76,7 @@ const atLayout = "2006-01-02T15:04:05.000Z07:00"
 //
 // V is the event format's version, not schema 2's row v. A field left at its
 // zero value is not written, and a field absent from a line reads as its zero
-// value; `ok` on a deliver line, `chars` on text and deliver lines and
+// value; `ok` on a deliver line, `chars` on text, deliver and choice lines and
 // `raw_chars` on a text line are always written.
 type Event struct {
 	V  int       `json:"v"`
@@ -273,7 +275,7 @@ func (e Event) MarshalJSON() ([]byte, error) {
 	if e.Ev == "text" {
 		w.RawChars = &e.RawChars
 	}
-	if e.Ev == "text" || e.Ev == "deliver" {
+	if e.Ev == "text" || e.Ev == "deliver" || e.Ev == "choice" {
 		w.Chars = &e.Chars
 	}
 	return json.Marshal(w)
@@ -616,14 +618,26 @@ func NameTime(name string) (time.Time, bool) {
 	return t, err == nil
 }
 
+// SinceRedecode is the take's lines after its last recover line that decoded
+// it again: a recover with kind saved reused the text already saved and keeps
+// what came before it.
+func SinceRedecode(evs []Event) []Event {
+	for i := len(evs) - 1; i >= 0; i-- {
+		if evs[i].Ev == "recover" && evs[i].Kind != "saved" {
+			return evs[i+1:]
+		}
+	}
+	return evs
+}
+
 // Prerefine is the text the model step was given on its last answer since the
-// take's last recover line, when that answer changed it: a phone refine line
-// carries raw (the text given) and text (the text made). Empty otherwise.
+// take's last re-decoding recover line (SinceRedecode), when that answer
+// changed it: a phone refine line carries raw (the text given) and text (the
+// text made). Empty otherwise.
 func Prerefine(evs []Event) string {
+	evs = SinceRedecode(evs)
 	for i := len(evs) - 1; i >= 0; i-- {
 		switch evs[i].Ev {
-		case "recover":
-			return ""
 		case "refine":
 			e := evs[i]
 			before, after := strings.TrimSpace(e.Raw), strings.TrimSpace(e.Text)

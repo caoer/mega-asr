@@ -579,7 +579,7 @@ func Default() Config {
 			KeyFile: filepath.Join(ConfigDir(), "openai.key"), Hotwords: true}},
 		Postprocess: PostConfig{JoinWords: []string{}},
 		Names: NamesConfig{On: true, URL: names.URL, Model: names.Model, People: filepath.Join(ConfigDir(), "people.json"),
-			KeyFile: filepath.Join(ConfigDir(), "typesafe.key"), Threshold: 0.5, Timeout: MS(1500)},
+			KeyFile: filepath.Join(ConfigDir(), "typesafe.key"), Threshold: 0.5, Timeout: MS(4000)},
 		Refine: RefineConfig{Mode: "fix-words", Model: "claude-haiku-5-5", Effort: "low",
 			AgentCopy: "refined", Context: RefineContextConfig{Screen: "off", Exclude: slices.Clone(ScreenExclude)}, Providers: map[string]RefineProviderConfig{}},
 		Deliver: DeliverConfig{HerdrApps: []string{"com.github.wez.wezterm"}},

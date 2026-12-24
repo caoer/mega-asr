@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // A cloud engine is Named only while the config runs it, as asr.engine or
@@ -63,6 +64,9 @@ func TestNamesGateURLAndModel(t *testing.T) {
 	g := l.NamesGate()
 	if g.Jev.URL != "https://router.example/api/v1/systemone" || g.Jev.Model != "provider/jev-1.14" {
 		t.Fatalf("NamesGate Jev = %+v, want configured url/model", g.Jev)
+	}
+	if g.Timeout != 4*time.Second {
+		t.Fatalf("NamesGate default Timeout = %v, want 4s", g.Timeout)
 	}
 	for _, bad := range []string{
 		"[names]\nurl = \"ftp://router.example/v1\"\n",

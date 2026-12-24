@@ -138,6 +138,10 @@ func (l *Labels) Save(dir string, in Label) (Row, error) {
 	}
 	// answers: every engine's text, or the delivered text alone; none for a
 	// silent take, whose engine texts are invented
+	evs, _ := store.Read(filepath.Join(dir, id))
+	if row.Delivered == "" {
+		row.Delivered = deliveredOf(store.SinceRedecode(evs))
+	}
 	answers := map[string]string{}
 	if rec != nil {
 		row.Primary, row.DeliveredBy, row.Engines = rec.Primary, rec.DeliveredBy, map[string]EngineResult{}
@@ -151,16 +155,16 @@ func (l *Labels) Save(dir string, in Label) (Row, error) {
 	} else if row.Delivered != "" {
 		answers[Delivered] = row.Delivered
 	}
-	if evs, _ := store.Read(filepath.Join(dir, id)); len(evs) > 0 {
-		if row.Prerefine = store.Prerefine(evs); row.Prerefine != "" {
-			answers[Prerefine] = row.Prerefine
-		}
+	if row.Prerefine = store.Prerefine(evs); row.Prerefine != "" {
+		answers[Prerefine] = row.Prerefine
 	}
 	correct := make([]string, len(in.Correct))
 	for i, name := range in.Correct {
-		correct[i] = name
-		if name == "prerefine" {
+		switch correct[i] = name; name {
+		case "prerefine":
 			correct[i] = Prerefine
+		case "refined":
+			correct[i] = Delivered
 		}
 	}
 	in.Correct = correct
@@ -190,8 +194,9 @@ func (l *Labels) Save(dir string, in Label) (Row, error) {
 		}
 		slices.Sort(names)
 		for _, name := range names {
-			// A click on one of a refined take's two texts never names the other.
-			if row.LabelSource == ByClick && row.Prerefine != "" && (name == Prerefine || name == Delivered) {
+			// A refined take's two texts are named by the click or the typed match below,
+			// never by matching up to punctuation here.
+			if row.Prerefine != "" && (name == Prerefine || name == Delivered) {
 				continue
 			}
 			if !slices.Contains(row.Correct, name) && same(answers[name], ref) {
@@ -200,16 +205,30 @@ func (l *Labels) Save(dir string, in Label) (Row, error) {
 		}
 	}
 	if row.Prerefine != "" && !in.Clear {
-		raw, delivered := slices.Contains(row.Correct, Prerefine), slices.Contains(row.Correct, Delivered)
+		row.Picked = "custom"
 		switch {
-		case in.Picked == "custom" && row.LabelSource == ByTyping:
-			row.Picked, row.Correct = "custom", nil
-		case row.LabelSource == ByClick && row.Correct[0] == Prerefine, raw && !delivered:
+		case row.LabelSource == ByClick && row.Correct[0] == Prerefine:
 			row.Picked = "raw"
-		case row.LabelSource == ByClick && row.Correct[0] == Delivered, delivered && !raw:
+		case row.LabelSource == ByClick && row.Correct[0] == Delivered:
 			row.Picked = "refined"
-		default:
-			row.Picked = "custom"
+		case row.LabelSource == ByTyping && in.Picked != "custom" && ref != "":
+			// As the phone's Labels.row: an exact match names its text; a match up to
+			// punctuation and case names it only when it does not match the other text too.
+			match := ""
+			switch d, r := same(ref, row.Delivered), same(ref, row.Prerefine); {
+			case ref == row.Delivered:
+				match = Delivered
+			case ref == row.Prerefine:
+				match = Prerefine
+			case d && !r:
+				match = Delivered
+			case r && !d:
+				match = Prerefine
+			}
+			if match != "" {
+				row.Correct = append([]string{match}, row.Correct...)
+				row.Picked = map[string]string{Delivered: "refined", Prerefine: "raw"}[match]
+			}
 		}
 	}
 	row.Ref, row.Lang, row.Note = ref, Lang(ref), note
@@ -231,6 +250,23 @@ func (l *Labels) Save(dir string, in Label) (Row, error) {
 		return Row{}, err
 	}
 	return row, f.Close()
+}
+
+// deliveredOf is the delivered text of a take without a .txt (a take with a
+// failed chunk keeps none): its last auto deliver line's text, else its last
+// answered refine line's, as the phone's TakeStore.saveLabel reads it.
+func deliveredOf(evs []store.Event) string {
+	for i := len(evs) - 1; i >= 0; i-- {
+		if e := evs[i]; e.Ev == "deliver" && e.Via == "auto" && strings.TrimSpace(e.Text) != "" {
+			return strings.TrimSpace(e.Text)
+		}
+	}
+	for i := len(evs) - 1; i >= 0; i-- {
+		if e := evs[i]; e.Ev == "refine" && e.Why == "" && strings.TrimSpace(e.Text) != "" {
+			return strings.TrimSpace(e.Text)
+		}
+	}
+	return ""
 }
 
 // backupText reports whether the text of the take at base was decoded with

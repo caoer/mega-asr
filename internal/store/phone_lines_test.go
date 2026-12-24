@@ -1,7 +1,9 @@
 package store
 
 import (
+	"encoding/json"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -29,11 +31,29 @@ func TestPhoneLines(t *testing.T) {
 	if l := evs[3]; l.Kind != "raw" || l.Note != "模型改错了" {
 		t.Errorf("label line %+v", l)
 	}
-	// A recovery after the answer starts the take over; an unchanged answer has no second text.
+	// A recovery that decoded the take again starts it over; one that reused its saved text
+	// keeps the text before the step. An unchanged answer has no second text.
 	if got := Prerefine(append(evs, Event{Ev: "recover"})); got != "" {
 		t.Errorf("after recover: %q", got)
 	}
+	if got := Prerefine(append(evs, Event{Ev: "recover", Kind: "saved"})); got != "今天去公司" {
+		t.Errorf("after a saved-text recover: %q", got)
+	}
 	if got := Prerefine([]Event{{Ev: "refine", Raw: "同", Text: "同"}}); got != "" {
 		t.Errorf("unchanged: %q", got)
+	}
+	// Written back, a choice line keeps its chars and a label line its note.
+	for i, want := range map[int]string{2: `"chars":5`, 3: `"note":"模型改错了"`} {
+		b, err := json.Marshal(evs[i])
+		if err != nil || !strings.Contains(string(b), want) {
+			t.Errorf("line %d written as %s (%v)", i, b, err)
+		}
+		var back Event
+		if err := json.Unmarshal(b, &back); err != nil || back.Chars != evs[i].Chars || back.Note != evs[i].Note || back.Text != evs[i].Text {
+			t.Errorf("line %d read back as %+v (%v)", i, back, err)
+		}
+	}
+	if b, _ := json.Marshal(Event{Ev: "choice", Kind: "pick", Source: "delivered"}); !strings.Contains(string(b), `"chars":0`) {
+		t.Errorf("an empty pick is written without chars: %s", b)
 	}
 }
