@@ -27,6 +27,9 @@ const atLayout = "2006-01-02T15:04:05.000Z07:00"
 //	mic_live, no_signal
 //	              after_s
 //	backup_on     after_s, source (optional: the backup input's device name)
+//	lost          after_s, dur_s: the input left out that much there and the
+//	              WAV holds zeros in its place (a hole of 0.1 s or more); with
+//	              n, no after_s: n shorter ones, dur_s in all
 //	doubao_filter after_s (absent at 0), source: from there Doubao heard the
 //	              take through this noise filter (SteadyNoiseFilter.name), or,
 //	              at off, as recorded again (phone). The filter ran on the
@@ -47,7 +50,8 @@ const atLayout = "2006-01-02T15:04:05.000Z07:00"
 //	text          engine, raw_chars, chars, failed_chunks, latency_ms, stream_err,
 //	              sha256, audio main/backup
 //	hold          why cancelled/deliver_failed/asr_failed/refine_failed/interrupted/
-//	              delivery_cut/empty
+//	              delivery_cut/empty/incomplete (pasted, its Enter not pressed:
+//	              err says what the recording lacks)
 //	names         n (spans judged), names (from, to, person, p: each span
 //	              written as a listed name), latency_ms, err: the dictation
 //	              names gate fired; .txt keeps the text before it

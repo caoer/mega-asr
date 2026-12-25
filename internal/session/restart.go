@@ -396,7 +396,7 @@ func (c *Controller) recoverBackup(base string, s []int16) ([]int16, bool) {
 }
 
 // withBackup is the kept take's main track s with its backup track standing
-// in wherever s was dead and the backup holds a voice (splice), the backup
+// in wherever s was dead and the backup holds a voice (rescue), the backup
 // lined up by recoveredOffset: the audio a take's text labelled audio
 // backup came from. used counts the backup's samples taken, dead the spans
 // in which s delivered nothing; with no span, or an empty backup track, out
@@ -411,12 +411,12 @@ func (c *Controller) withBackup(base string, s []int16) (out []int16, used, dead
 		bt = in.Bluetooth()
 	}
 	evs, _ := store.Read(base)
-	spans := deadSpans(s, bt, streamEnded(evs))
+	spans := deadSpans(s, bt, streamEnded(evs), lostOf(evs))
 	if len(spans) == 0 || len(bk) == 0 {
 		return s, 0, 0, nil
 	}
-	out, used = splice(s, bk, recoveredOffset(evs, len(s), len(bk)), spans)
-	return out, used, len(spans), nil
+	res := rescue(s, bk, recoveredOffset(evs, len(s), len(bk)), spans, len(s), bt)
+	return res.out, res.used, len(spans), nil
 }
 
 // streamEnded reports whether a take's record evs says its main stream
@@ -431,7 +431,7 @@ func streamEnded(evs []store.Event) bool {
 }
 
 // recoveredOffset is where a kept take's backup track, bk samples long,
-// starts on its main track, n samples long (splice's off), by its record
+// starts on its main track, n samples long (rescue's off), by its record
 // evs. When both tracks recorded until the take stopped or was cut, their
 // ends line up. When one ended first — the main's stream on its own (a stop
 // of kind stream_end), or the backup (a backup_off line after its
@@ -459,45 +459,25 @@ func recoveredOffset(evs []store.Event, n, bk int) int {
 }
 
 // deadSpans is where the main track s delivered nothing, judged block by
-// block as record judges it while the take records: a run of digital
-// silence of audio.DeadAfter, audio.BluetoothWarmup on a Bluetooth input
-// until its first live sample, from the run's first block, and a Bluetooth
-// input's warm-up itself; then as the track ends (endSpans), the whole take
-// when none of it was heard, and the time after its last block when its
-// stream ended on its own (cut). It is heard once a run of
-// audio.HeardAfter above audio.DeadLevel has arrived.
-func deadSpans(s []int16, bluetooth, cut bool) []span {
-	var mon audio.Monitor
-	var dead []span
-	var hearing audio.Hearing
-	warming, on := bluetooth, false
-	for total := 0; total < len(s); {
-		b := s[total:min(total+audio.Block, len(s))]
-		if warming && slices.ContainsFunc(b, func(v int16) bool { return v != 0 }) {
-			warming = false
-			if !on && total > 0 {
-				dead = append(dead, span{from: 0, to: total})
-			}
-		}
-		after := audio.DeadAfter
-		if warming {
-			after = audio.BluetoothWarmup
-		}
-		mon.Add(b)
-		hearing.Add(b)
-		silent := mon.Silent()
-		if now := silent >= after; now != on {
-			on = now
-			if on {
-				judged := (total + len(b)) / audio.Block
-				dead = openSpan(dead, (judged-int(silent/audio.BlockDuration))*audio.Block)
-			} else {
-				dead[len(dead)-1].to = total
-			}
-		}
-		total += len(b)
+// block as record judges it while the take records; lost is what its record
+// says the input left out, and cut says its stream ended on its own.
+func deadSpans(s []int16, bluetooth, cut bool, lost []audio.Span) []span {
+	d := newDeadTrack(bluetooth)
+	for i := 0; i < len(s); i += audio.Block {
+		d.add(s[i:min(i+audio.Block, len(s))])
 	}
-	return endSpans(dead, len(s), hearing.Heard(), cut)
+	return d.spans(lost, cut)
+}
+
+// lostOf is what a take's record evs says its input left out.
+func lostOf(evs []store.Event) (lost []audio.Span) {
+	for _, e := range evs {
+		if e.Ev == "lost" && e.N == 0 {
+			from := int(e.AfterS * audio.Rate)
+			lost = append(lost, audio.Span{From: from, To: from + int(e.DurS*audio.Rate)})
+		}
+	}
+	return lost
 }
 
 func exists(p string) bool {

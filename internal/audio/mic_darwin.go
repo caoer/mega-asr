@@ -23,11 +23,13 @@ type micState struct {
 	dev        inputDev
 	sampleRate float64
 	note       string
-	e       error
-	id      uintptr
-	proc    uintptr
-	raw     chan []float32 // mono blocks at the device's rate
-	done    chan struct{}  // closed once the output channel is
+	e          error
+	id         uintptr
+	proc       uintptr
+	raw        chan micBlock // mono blocks at the device's rate
+	lost       Lost          // what the device left out
+	endedAt    atomic.Int64  // when halt closed the device, since began
+	done       chan struct{} // closed once the output channel is
 
 	held      bool        // Start holds the device warm (see holdWarm); halt releases it
 	stopReq   atomic.Bool // Stop was called: a later failure is not the take's
@@ -142,7 +144,7 @@ func (m *Mic) Start(ctx context.Context) (<-chan []int16, error) {
 		return nil, fmt.Errorf("%s reports no sample rate", d.name)
 	}
 	m.dev, m.note, m.sampleRate = d, note, math.Round(rate)
-	m.raw = make(chan []float32, 1024) // ≈ 10 s of 512-frame blocks
+	m.raw = make(chan micBlock, 1024) // ≈ 10 s of 512-frame blocks
 	m.id = micSeq.Add(1)
 	mics.Store(m.id, m)
 	if st := createIOProcID(d.id, micCallback, m.id, &m.proc); st != 0 {
@@ -164,7 +166,13 @@ func (m *Mic) Start(ctx context.Context) (<-chan []int16, error) {
 	}
 	out := make(chan []int16, 256)
 	m.done = make(chan struct{})
-	p := &micPump{name: d.name, raw: m.raw, out: out, rs: newResampler(rate), first: micFirstBlock, stall: MicStall, halt: m.halt, deviceWatch: true}
+	p := &micPump{name: d.name, rate: rate, raw: m.raw, out: out, rs: newResampler(rate), first: micFirstBlock, stall: MicStall, halt: m.halt, deviceWatch: true,
+		lost: func(from, to int) {
+			m.mu.Lock()
+			m.lost.add(from, to)
+			m.mu.Unlock()
+		},
+		ended: func() time.Duration { return time.Duration(m.endedAt.Load()) }}
 	go func() {
 		p.run()
 		close(m.done)
@@ -216,6 +224,7 @@ func (m *Mic) halt(err error) {
 	}
 	m.mu.Unlock()
 	m.haltOnce.Do(func() {
+		m.endedAt.Store(int64(time.Since(m.began)))
 		m.stopping.Store(true)
 		devStop(m.dev.id, m.proc) // returns once the IO thread has left micProc
 		destroyIOProcID(m.dev.id, m.proc)
@@ -329,6 +338,20 @@ func (m *Mic) Err() error {
 	return m.e
 }
 
+// Lost is what the device left out. Valid once the stream has ended.
+func (m *Mic) Lost() Lost {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lost
+}
+
+// StopTail is how long the opened device still streams after Stop.
+func (m *Mic) StopTail() time.Duration {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return effectiveTail(m.Tail, m.dev)
+}
+
 // Note is what the user should know about a successful Start — the pinned
 // device is not connected and another one records — or empty.
 func (m *Mic) Note() string {
@@ -391,13 +414,24 @@ func micProc(dev uint32, now, inData unsafe.Pointer, inTime, outData, outTime un
 	if len(block) == 0 {
 		return 0
 	}
-	m.lastBlock.Store(max(1, int64(time.Since(m.began))))
+	at := max(1, time.Since(m.began))
+	m.lastBlock.Store(int64(at))
 	select {
-	case m.raw <- block:
+	case m.raw <- micBlock{at, sampleTime(inTime), block}:
 	default:
 		m.overruns.Add(1)
 	}
 	return 0
+}
+
+// sampleTime is an AudioTimeStamp's mSampleTime, below 0 when its mFlags say
+// it holds none.
+func sampleTime(ts unsafe.Pointer) float64 {
+	const flagsAt, sampleValid = 56, 1
+	if ts == nil || *(*uint32)(unsafe.Add(ts, flagsAt))&sampleValid == 0 {
+		return -1
+	}
+	return *(*float64)(ts)
 }
 
 // PrimeMic opens the built-in input for a moment and closes it, so macOS

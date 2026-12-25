@@ -20,26 +20,41 @@ type overlay interface {
 	Hide()
 }
 
+type msgKind int
+
+const (
+	msgNone msgKind = iota
+	msgFlash
+	msgNotice
+	msgAlert
+)
+
 // overlayUI draws the controller's view on the overlay. A message lies over
 // whatever the view shows — the waveform of a take that is still recording
-// keeps moving under it: a flash for 1.5 s, an alert for 6 s. A flash
-// replaces a flash; nothing cuts an alert short, so a failure stays readable.
-// A flash that comes during an alert waits for it, the newest such flash
-// only; an alert that comes during one waits its turn, unless the same text
-// is on the label or waiting already. The no-signal notice is the view's own
-// label, not a message: it neither waits for nor cuts short a message, shows
-// whenever no message is on the label, and lasts as long as the silence.
+// keeps moving under it: a flash for 1.5 s, a failure alert for 6 s, and an
+// informational notice (Notice) for 6 s while idle. A flash replaces a flash
+// or notice; nothing cuts an alert short, so a failure stays readable. A
+// notice never covers a recording take and yields immediately when a new
+// recording starts, a flash arrives, or an alert arrives; a notice deferred
+// while a take records or an alert is up keeps the newest text and shows once
+// no take records and no alert is up. A flash that comes during an alert
+// waits for it, the newest such flash only; an alert that comes during one
+// waits its turn, unless the same text is on the label or waiting already.
+// The no-signal notice is the view's own label, not a message: it neither
+// waits for nor cuts short a message, shows whenever no message is on the
+// label, and lasts as long as the silence.
 type overlayUI struct {
-	ov    overlay
-	after func(time.Duration, func()) *time.Timer // time.AfterFunc
-	mu    sync.Mutex
-	v     session.View
-	msg   string             // the message on the label; "": the view's own
-	alert bool               // msg is an alert
-	timer *time.Timer        // ends msg
-	queue []string           // alerts waiting for msg
-	flash string             // the flash waiting for the alerts
-	view  func(session.View) // hears every view too; nil hears nothing
+	ov            overlay
+	after         func(time.Duration, func()) *time.Timer // time.AfterFunc
+	mu            sync.Mutex
+	v             session.View
+	msg           string             // the message on the label; "": the view's own
+	kind          msgKind            // kind of msg
+	timer         *time.Timer        // ends msg
+	queue         []string           // alerts waiting for msg
+	flash         string             // the flash waiting for the alerts
+	pendingNotice string             // newest notice waiting until idle and no alert is up
+	view          func(session.View) // hears every view too; nil hears nothing
 }
 
 const (
@@ -50,7 +65,16 @@ const (
 func (u *overlayUI) Show(v session.View) {
 	u.mu.Lock()
 	u.v = v
-	u.renderLocked()
+	if (v.Quality != nil || !v.Started.IsZero()) && u.kind == msgNotice {
+		u.clearMsgLocked()
+	}
+	if v.Quality == nil && v.Started.IsZero() && u.kind == msgNone && u.pendingNotice != "" {
+		next := u.pendingNotice
+		u.pendingNotice = ""
+		u.showLocked(next, msgNotice)
+	} else {
+		u.renderLocked()
+	}
 	u.mu.Unlock()
 	if u.view != nil {
 		u.view(v)
@@ -60,18 +84,29 @@ func (u *overlayUI) Show(v session.View) {
 func (u *overlayUI) Flash(msg string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if u.alert {
+	if u.kind == msgAlert {
 		u.flash = msg
 		return
 	}
-	u.showLocked(msg, false)
+	u.showLocked(msg, msgFlash)
+}
+
+func (u *overlayUI) Notice(msg string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.kind == msgAlert || u.v.Quality != nil || !u.v.Started.IsZero() {
+		u.pendingNotice = msg
+		return
+	}
+	u.pendingNotice = ""
+	u.showLocked(msg, msgNotice)
 }
 
 func (u *overlayUI) Alert(msg string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if !u.alert {
-		u.showLocked(msg, true)
+	if u.kind != msgAlert {
+		u.showLocked(msg, msgAlert)
 		return
 	}
 	if msg != u.msg && !slices.Contains(u.queue, msg) {
@@ -79,14 +114,22 @@ func (u *overlayUI) Alert(msg string) {
 	}
 }
 
+func (u *overlayUI) clearMsgLocked() {
+	if u.timer != nil {
+		u.timer.Stop()
+		u.timer = nil
+	}
+	u.msg, u.kind = "", msgNone
+}
+
 // showLocked puts msg on the label for its time; then the next waiting alert,
-// else the waiting flash, else the view's own label.
-func (u *overlayUI) showLocked(msg string, alert bool) {
+// else the waiting flash, else a deferred notice when idle, else the view's own label.
+func (u *overlayUI) showLocked(msg string, kind msgKind) {
 	if u.timer != nil {
 		u.timer.Stop()
 	}
 	d := flashFor
-	if alert {
+	if kind == msgAlert || kind == msgNotice {
 		d = alertFor
 	}
 	var t *time.Timer
@@ -96,21 +139,25 @@ func (u *overlayUI) showLocked(msg string, alert bool) {
 		if u.timer != t {
 			return
 		}
-		u.msg, u.alert, u.timer = "", false, nil
+		u.msg, u.kind, u.timer = "", msgNone, nil
 		switch {
 		case len(u.queue) > 0:
 			next := u.queue[0]
 			u.queue = u.queue[1:]
-			u.showLocked(next, true)
+			u.showLocked(next, msgAlert)
 		case u.flash != "":
 			next := u.flash
 			u.flash = ""
-			u.showLocked(next, false)
+			u.showLocked(next, msgFlash)
+		case u.pendingNotice != "" && u.v.Quality == nil && u.v.Started.IsZero():
+			next := u.pendingNotice
+			u.pendingNotice = ""
+			u.showLocked(next, msgNotice)
 		default:
 			u.renderLocked()
 		}
 	})
-	u.msg, u.alert, u.timer = msg, alert, t
+	u.msg, u.kind, u.timer = msg, kind, t
 	u.renderLocked()
 }
 
@@ -149,7 +196,7 @@ func (u *overlayUI) renderLocked() {
 		label += " · → " + v.Target
 	}
 	dev, devWarn := overlayDevice(v)
-	u.ov.Show(label, mac.Wave{Quality: v.Quality, Device: dev, DeviceWarn: devWarn, Warming: v.Warming, Live: v.Live})
+	u.ov.Show(label, mac.Wave{Quality: v.Quality, Device: dev, DeviceWarn: devWarn, Warming: v.Warming && !v.NoSignal, Live: v.Live})
 	u.ov.Stopwatch(v.Started, v.Estimate)
 }
 

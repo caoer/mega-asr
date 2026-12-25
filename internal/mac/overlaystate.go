@@ -89,6 +89,14 @@ func clippedRecently(q []audio.Quality) bool {
 	return false
 }
 
+// overlayLayout returns whether waveform bars are hidden and whether the main
+// label is vertically centred for one rendered frame.
+func overlayLayout(hasWave, warm bool, dev string) (hideBars, centerMain bool) {
+	hideBars = warm || !hasWave
+	centerMain = !hasWave && dev == ""
+	return hideBars, centerMain
+}
+
 // stopwatchText is "transcribing 0:07", with " (~0:03 left)" when the
 // estimate is known (left > 0). Elapsed truncates, left rounds up.
 func stopwatchText(elapsed, left time.Duration) string {

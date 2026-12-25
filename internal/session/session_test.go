@@ -1106,7 +1106,10 @@ func TestSilenceNotDecoded(t *testing.T) {
 			}
 			r.take(t)
 			want, st := "", "empty/"
-			if c.text != "" {
+			switch {
+			case c.chunks: // 2 s on no microphone
+				want, st = "telegram|"+c.text, "undelivered/incomplete"
+			case c.text != "":
 				want, st = "telegram|"+c.text, "pasted/"
 			}
 			if r.del.got() != want || state(base) != st || r.asr.n() != c.calls {

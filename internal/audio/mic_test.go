@@ -170,13 +170,13 @@ func TestCheckChannel(t *testing.T) {
 
 // pumpRun drives a micPump over raw and returns what it delivered and the
 // error it halted with.
-func pumpRun(t *testing.T, feed func(raw chan<- []float32), first, stall time.Duration) ([]int16, error) {
+func pumpRun(t *testing.T, feed func(raw chan<- micBlock), first, stall time.Duration) ([]int16, error) {
 	t.Helper()
-	raw := make(chan []float32, 16)
+	raw := make(chan micBlock, 16)
 	out := make(chan []int16, 64)
 	var halted error
 	halts := 0
-	p := micPump{name: boom.name, raw: raw, out: out, rs: newResampler(Rate), first: first, stall: stall,
+	p := micPump{name: boom.name, raw: raw, out: out, rate: Rate, rs: newResampler(Rate), first: first, stall: stall,
 		halt: func(err error) {
 			halts++
 			halted = err
@@ -205,13 +205,13 @@ func pumpRun(t *testing.T, feed func(raw chan<- []float32), first, stall time.Du
 func TestMicPumpStall(t *testing.T) {
 	want := "Boom Mic stopped delivering audio"
 	// No first block within its allowance.
-	if _, err := pumpRun(t, func(chan<- []float32) {}, 30*time.Millisecond, time.Hour); err == nil || err.Error() != want {
+	if _, err := pumpRun(t, func(chan<- micBlock) {}, 30*time.Millisecond, time.Hour); err == nil || err.Error() != want {
 		t.Fatalf("no first block: err %v, want %q", err, want)
 	}
 	// Blocks, then nothing for the stall window.
-	got, err := pumpRun(t, func(raw chan<- []float32) {
+	got, err := pumpRun(t, func(raw chan<- micBlock) {
 		for range 5 {
-			raw <- make([]float32, 320)
+			raw <- micBlock{sample: -1, s: make([]float32, 320)}
 		}
 	}, time.Hour, 50*time.Millisecond)
 	if err == nil || err.Error() != want {
@@ -227,12 +227,12 @@ func TestMicPumpDrainsOnClose(t *testing.T) {
 	for i := range block {
 		block[i] = 0.5
 	}
-	raw := make(chan []float32, 16)
+	raw := make(chan micBlock, 16)
 	out := make(chan []int16, 64)
-	p := micPump{name: "x", raw: raw, out: out, rs: newResampler(Rate), first: time.Hour, stall: time.Hour,
+	p := micPump{name: "x", raw: raw, out: out, rate: Rate, rs: newResampler(Rate), first: time.Hour, stall: time.Hour,
 		halt: func(error) { t.Error("halted on a clean close") }}
 	for range 10 {
-		raw <- block
+		raw <- micBlock{sample: -1, s: block}
 	}
 	close(raw)
 	p.run()
@@ -294,5 +294,80 @@ func TestEffectiveTailBluetoothFloor(t *testing.T) {
 	}
 	if got := effectiveTail(time.Second, btClassic); got != time.Second {
 		t.Fatalf("explicit longer tail = %v, want 1s", got)
+	}
+}
+
+// pumpBlocks runs a micPump over bs, closed at ended, and returns what it
+// delivered and what it says was left out.
+func pumpBlocks(bs []micBlock, ended time.Duration) (got []int16, lost Lost) {
+	raw, out := make(chan micBlock, len(bs)), make(chan []int16, len(bs)*2+2)
+	for _, b := range bs {
+		raw <- b
+	}
+	close(raw)
+	p := micPump{name: "x", rate: Rate, raw: raw, out: out, rs: newResampler(Rate), first: time.Hour, stall: time.Hour,
+		lost: lost.add, ended: func() time.Duration { return ended }}
+	p.run()
+	for s := range out {
+		got = append(got, s...)
+	}
+	return got, lost
+}
+
+// What a device leaves out stays in the stream as zeros, once, at the time it
+// was missed: cycles Core Audio skipped, by the device's sample count; a
+// pause the count does not show, by the clock; and the time since the last
+// block when the take is stopped inside a stall.
+func TestMicPumpKeepsWhatTheDeviceLeftOut(t *testing.T) {
+	const ms = time.Millisecond
+	loud := make([]float32, Block)
+	for i := range loud {
+		loud[i] = 0.5
+	}
+	// block n ends at its own time and count, both moved by a hole.
+	block := func(n int, late, count time.Duration) micBlock {
+		return micBlock{at: time.Duration(n+1)*BlockDuration + late, sample: float64(n*Block) + count.Seconds()*Rate, s: loud}
+	}
+	run := func(from, to int, late, count time.Duration) (bs []micBlock) {
+		for n := from; n < to; n++ {
+			bs = append(bs, block(n, late, count))
+		}
+		return bs
+	}
+	for _, c := range []struct {
+		name   string
+		blocks []micBlock
+		ended  time.Duration
+		spans  int
+		skips  int
+		zeros  time.Duration
+	}{
+		{"nothing missing", run(0, 50, 0, 0), 1005 * ms, 0, 0, 0},
+		{"a skipped cycle", slices.Concat(run(0, 25, 0, 0), run(25, 50, 20*ms, 20*ms)), 1025 * ms, 0, 1, 20 * ms},
+		{"half a second skipped", slices.Concat(run(0, 25, 0, 0), run(25, 50, 500*ms, 500*ms)), 1505 * ms, 1, 0, 500 * ms},
+		{"a pause the count does not show", slices.Concat(run(0, 25, 0, 0), run(25, 50, 500*ms, 0)), 1505 * ms, 1, 0, 500 * ms},
+		{"a callback that ran late, then the jump", slices.Concat(run(0, 25, 0, 0), run(25, 26, 300*ms, 0), run(26, 50, 300*ms, 300*ms)), 1305 * ms, 1, 0, 300 * ms},
+		{"stopped 1.5 s into a stall", run(0, 50, 0, 0), 2500 * ms, 1, 0, 1500 * ms},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got, lost := pumpBlocks(c.blocks, c.ended)
+			zeros := 0
+			for _, v := range got {
+				if v == 0 {
+					zeros++
+				}
+			}
+			near := func(a, b time.Duration) bool { return max(a-b, b-a) <= 8*ms }
+			all := lost.Short
+			for _, s := range lost.Spans {
+				all += time.Duration(s.To-s.From) * time.Second / Rate
+			}
+			if len(lost.Spans) != c.spans || lost.Skips != c.skips || !near(all, c.zeros) || !near(time.Duration(zeros)*time.Second/Rate, c.zeros) {
+				t.Fatalf("left out %+v, %d zeros; want %d spans, %d skips, %v", lost, zeros, c.spans, c.skips, c.zeros)
+			}
+			if want := time.Duration(len(c.blocks))*BlockDuration + c.zeros; !near(time.Duration(len(got))*time.Second/Rate, want) {
+				t.Fatalf("%d samples, want %v", len(got), want)
+			}
+		})
 	}
 }

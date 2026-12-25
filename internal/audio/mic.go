@@ -13,7 +13,8 @@ var ErrMicUnsupported = errors.New("local mic capture needs macOS")
 // device itself — no aggregate and no process tap, so macOS asks for the
 // Microphone grant only. A pinned device that is not connected falls back
 // to a wired input (see pickInput) and Note says so. A device that stops
-// calling back for MicStall ends the stream with an error naming it.
+// calling back for MicStall ends the stream with an error naming it; time it
+// leaves out is zeros in the stream, named by Lost (see MicGap).
 type Mic struct {
 	UID string // input device UID; "" or "default" is the system default input
 	// Name is the pinned device's display name, for the note when it is not
@@ -53,6 +54,11 @@ const BluetoothWarmup = 6 * time.Second
 // when Mic.Tail is positive: measured AirPods Pro uplink lag reaches ~300 ms
 // (p90), so 300 ms alone clips the final syllable on Bluetooth routes.
 const BluetoothTail = 650 * time.Millisecond
+
+// BluetoothLag is how far a Bluetooth input's sound arrives behind a wired
+// input's (140 ms, by the recordings of two headsets beside a
+// backup track): the same word lies that much later on its track.
+const BluetoothLag = 140 * time.Millisecond
 
 func effectiveTail(tail time.Duration, d inputDev) time.Duration {
 	if tail > 0 && d.bluetooth() && tail < BluetoothTail {
@@ -243,18 +249,55 @@ func monoOf(bufs []ioBuf, channel int) []float32 {
 	return out
 }
 
+// MicGap is how long a hole in a device's stream is before Lost names it.
+// Core Audio skips a client's cycles when the Mac is too busy to serve them,
+// one or a few of about 10 ms at a time, and a device can pause for longer.
+// Every hole is kept in the stream as zeros, so a word stays at the time it
+// was said.
+const MicGap = 100 * time.Millisecond
+
+// Span is a stretch [From, To) of a stream's samples.
+type Span struct{ From, To int }
+
+// Lost is what a device left out of a stream, which holds zeros there: the
+// holes over MicGap one by one, and the shorter ones' number and time.
+type Lost struct {
+	Spans []Span
+	Skips int
+	Short time.Duration
+}
+
+// micBlock is one callback's mono samples, when it came, counted from the
+// device's start, and the device's own count of the samples before it, below
+// 0 when it gives none.
+type micBlock struct {
+	at     time.Duration
+	sample float64
+	s      []float32
+}
+
 // micPump resamples a device's mono blocks to Rate and delivers them on
-// out, which it closes once raw is closed and drained. No block within
-// first, or none for stall after one, halts the device with an error naming
-// it; halt closes raw.
+// out, which it closes once raw is closed and drained. Where the device's
+// sample count jumps, or no block came for more than MicGap, zeros go out in
+// the missing samples' place and lost is told. ended, when set, is when the
+// device was closed: the time since its last block is lost too, from MicGap
+// on. No block within first, or none for stall after one, halts the device
+// with an error naming it; halt closes raw.
 type micPump struct {
 	name         string
-	raw          <-chan []float32
+	rate         float64
+	raw          <-chan micBlock
 	out          chan<- []int16
 	rs           *resampler
 	first, stall time.Duration
 	halt         func(error)
+	lost         func(from, to int)
+	ended        func() time.Duration
 	deviceWatch  bool
+
+	last  *micBlock
+	sent  int     // samples delivered on out
+	ahead float64 // samples put in by the clock that the sample count may still jump over
 }
 
 func (p *micPump) run() {
@@ -269,11 +312,16 @@ func (p *micPump) run() {
 		select {
 		case b, ok := <-p.raw:
 			if !ok {
+				if p.ended != nil && p.last != nil {
+					if d := p.ended() - p.last.at; d > MicGap {
+						p.hole(d.Seconds() * p.rate)
+					}
+				}
 				return
 			}
-			if s := p.rs.push(b); len(s) > 0 {
-				p.out <- s
-			}
+			p.catchUp(b)
+			p.send(b.s)
+			p.last = &b
 			if stalled != nil {
 				timer.Reset(p.stall)
 			}
@@ -282,6 +330,63 @@ func (p *micPump) run() {
 			p.halt(fmt.Errorf("%s stopped delivering audio", p.name))
 		}
 	}
+}
+
+// catchUp puts in what the device left out between the last block and b: the
+// jump in its sample count, and time over MicGap that the count does not
+// show. A callback that ran late shows first as time, then as a jump; ahead
+// keeps the second from counting again.
+func (p *micPump) catchUp(b micBlock) {
+	if p.last == nil {
+		return
+	}
+	if b.at-p.last.at > time.Second {
+		p.ahead = 0
+	}
+	n := 0.0
+	if b.sample >= 0 && p.last.sample >= 0 {
+		if n = b.sample - p.last.sample - float64(len(p.last.s)); n < 0 || n > MicStall.Seconds()*p.rate {
+			n = 0 // the device counts anew
+		}
+		d := min(n, p.ahead)
+		n, p.ahead = n-d, p.ahead-d
+	}
+	quiet := (b.at-p.last.at).Seconds()*p.rate - float64(len(b.s)) - n
+	if quiet > MicGap.Seconds()*p.rate {
+		n += quiet
+		p.ahead += quiet
+	}
+	p.hole(n)
+}
+
+// hole delivers n missing device samples as zeros.
+func (p *micPump) hole(n float64) {
+	if n < 1 {
+		return
+	}
+	from := p.sent
+	p.send(make([]float32, int(n)))
+	if p.lost != nil {
+		p.lost(from, p.sent)
+	}
+}
+
+func (p *micPump) send(b []float32) {
+	if s := p.rs.push(b); len(s) > 0 {
+		p.sent += len(s)
+		p.out <- s
+	}
+}
+
+// add notes a hole [from, to).
+func (l *Lost) add(from, to int) {
+	d := time.Duration(to-from) * time.Second / Rate
+	if d < MicGap {
+		l.Skips++
+		l.Short += d
+		return
+	}
+	l.Spans = append(l.Spans, Span{from, to})
 }
 
 // watchInput checks the device clock independently of a blocked output pump.

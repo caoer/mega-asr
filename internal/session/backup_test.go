@@ -586,17 +586,17 @@ func TestBackupOff(t *testing.T) {
 // The backup's sample i is the main track's off+i: a dead span takes the
 // backup's samples over the same time, and a span open at the end runs to
 // the backup's end.
-func TestSplice(t *testing.T) {
+func TestRescueLinesUp(t *testing.T) {
 	sec := audio.Rate
 	main := slices.Concat(tone(sec, 1000), make([]int16, 2*sec), tone(sec, 1000))
 	bk := speech(4*sec, 2000) // opened 0.5 s into the main track
-	out, used := splice(main, bk, sec/2, []span{{sec, 3 * sec}})
-	if want := slices.Concat(main[:sec], bk[sec/2:5*sec/2], main[3*sec:]); used != 2*sec || !slices.Equal(out, want) {
-		t.Fatalf("closed span: %d samples, %d used", len(out), used)
+	r := rescue(main, bk, sec/2, []span{{sec, 3 * sec}}, len(main), false)
+	if want := slices.Concat(main[:sec], bk[sec/2:5*sec/2], main[3*sec:]); r.used != 2*sec || !slices.Equal(r.out, want) {
+		t.Fatalf("closed span: %d samples, %d used", len(r.out), r.used)
 	}
-	out, used = splice(main[:3*sec], bk, sec/2, []span{{sec, -1}})
-	if want := slices.Concat(main[:sec], bk[sec/2:]); used != 7*sec/2 || !slices.Equal(out, want) {
-		t.Fatalf("open span: %d samples, %d used", len(out), used)
+	r = rescue(main[:3*sec], bk, sec/2, []span{{sec, -1}}, 3*sec, false)
+	if want := slices.Concat(main[:sec], bk[sec/2:]); r.used != 7*sec/2 || !slices.Equal(r.out, want) {
+		t.Fatalf("open span: %d samples, %d used", len(r.out), r.used)
 	}
 }
 
@@ -647,31 +647,6 @@ func TestBackupRescueCompletenessControlsSubmit(t *testing.T) {
 				t.Fatal(r.ui.String())
 			}
 			t.Logf("backup=%d s healthy=%v delivered=%q state=%+v", tc.seconds, !tc.backupFails, r.del.got(), state)
-		})
-	}
-}
-
-func TestSpliceCoverageRequiresEveryDeadSpan(t *testing.T) {
-	sec := audio.Rate
-	main := make([]int16, 3*sec)
-	for _, tc := range []struct {
-		name     string
-		bk       []int16
-		off      int
-		dead     []span
-		complete bool
-	}{
-		{"whole healthy track", speech(3*sec, 2000), sec / 100, []span{{0, -1}}, true},
-		{"short whole track", speech(sec, 2000), 0, []span{{0, -1}}, false},
-		{"missing prefix", speech(3*sec, 2000), sec / 2, []span{{sec / 4, sec}}, false},
-		{"missing tail", speech(sec, 2000), 0, []span{{0, sec / 2}, {2 * sec, -1}}, false},
-		{"silent span", slices.Concat(speech(sec, 2000), make([]int16, sec)), 0, []span{{0, sec}, {sec, 2 * sec}}, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			_, _, complete := spliceCoverage(main, tc.bk, tc.off, tc.dead)
-			if complete != tc.complete {
-				t.Fatalf("complete=%v want=%v", complete, tc.complete)
-			}
 		})
 	}
 }
@@ -972,10 +947,9 @@ type errLiveSource struct {
 func (e errLiveSource) Err() error { return e.err }
 
 // When the main microphone delivers only silence (no capture error) and the
-// backup dies midway, Enter must be withheld, the take marked incomplete, and
-// the alert must report the missing recording rather than claiming a clean
-// backup switch.
-func TestBackupLostMidwayWithholdsEnterAndAlertsIncomplete(t *testing.T) {
+// backup dies midway, what follows is on neither track: the text is pasted,
+// its Enter held, and the alert says how much is missing, never a clean switch.
+func TestBackupLostMidwayHoldsTheEnter(t *testing.T) {
 	rx := audio.TakeInput{Source: "local", Name: "Rx", UID: "rx-uid", Transport: "usb"}
 	sd := audio.TakeInput{Source: "local", Name: "Studio", UID: "sd-uid", Transport: "usb"}
 	main := newLive()
@@ -1015,18 +989,9 @@ func TestBackupLostMidwayWithholdsEnterAndAlertsIncomplete(t *testing.T) {
 	r.c.Enter()
 	r.wait(t)
 
-	if got := r.del.got(); got != "telegram|backup" {
-		t.Fatalf("delivered = %q, want pasted without Enter", got)
-	}
-	if st := state(base); st != "undelivered/incomplete" {
-		t.Fatalf("state = %s, want undelivered/incomplete", st)
-	}
-	ui := r.ui.String()
-	if !strings.Contains(ui, "alert:录音不完整") || !strings.Contains(ui, "Studio: device stopped delivering audio") {
-		t.Fatalf("ui = %s; want incomplete alert naming backup error", ui)
-	}
-	if strings.Contains(ui, MsgBackupUsed(rx.Name, sd.Name)) {
-		t.Fatalf("incomplete backup emitted clean MsgBackupUsed: %s", ui)
+	wantHeld(t, r, base, "backup", "录音缺 8.0 秒")
+	if ui := r.ui.String(); strings.Contains(ui, MsgBackupUsed(rx.Name, sd.Name)) {
+		t.Fatalf("unexpected wording in ui: %s", ui)
 	}
 }
 
@@ -1078,6 +1043,362 @@ func TestBackupMainUnpluggedAlertsStreamEnd(t *testing.T) {
 				t.Fatalf("stream_end emitted MsgBackupUsed: %s", ui)
 			}
 		})
+	}
+}
+
+type slowStopLiveSource struct {
+	*live
+	releaseStop chan struct{}
+	stopCalled  chan struct{}
+}
+
+func (s *slowStopLiveSource) Stop() {
+	select {
+	case <-s.stopCalled:
+	default:
+		close(s.stopCalled)
+	}
+	<-s.releaseStop
+	s.live.Stop()
+}
+
+// Stopping a no-signal take must keep NoSignal and BackupDevice on the
+// transcribing view during the drain before takeBackup decides (never
+// reverting to a calm white dead main mic), and clear BackupDevice while
+// keeping NoSignal if takeBackup finds no usable voice on the backup.
+func TestBackupDrainKeepsNoSignalAndBackupView(t *testing.T) {
+	rx := audio.TakeInput{Source: "local", Name: "Podium Condenser", UID: "podium-uid", Transport: "usb"}
+	sd := audio.TakeInput{Source: "local", Name: "Boom Mic", UID: "boom-uid", Transport: "usb"}
+
+	t.Run("voiced backup stays amber through drain then switches", func(t *testing.T) {
+		main := &slowStopLiveSource{live: newLive(), releaseStop: make(chan struct{}), stopCalled: make(chan struct{})}
+		bk := newLive()
+		r, _ := backupRig(t, &fakeSource{}, func() audio.Source { return describedSource{bk, sd} })
+		r.c.NewSource = func() audio.Source { return describedSource{main, rx} }
+
+		r.c.Toggle()
+		bk.ch <- speech(audio.Rate*3, 2000)
+		main.ch <- make([]int16, audio.Rate*3)
+		for d := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+			if _, b, ns := r.c.RecordingDevice(); b == sd.Name && ns {
+				break
+			}
+			if time.Now().After(d) {
+				t.Fatal("never reached NoSignal with backup active")
+			}
+		}
+
+		r.c.Toggle()
+		<-main.stopCalled
+
+		r.ui.mu.Lock()
+		mid := slices.Clone(r.ui.views)
+		r.ui.mu.Unlock()
+		last := mid[len(mid)-1]
+		if last.Quality != nil || last.Started.IsZero() || !last.NoSignal || last.BackupDevice != sd.Name || last.Device != rx.Name {
+			close(main.releaseStop)
+			r.wait(t)
+			t.Fatalf("drain view = %+v; want Quality=nil, NoSignal=true, Device=%q, BackupDevice=%q", last, rx.Name, sd.Name)
+		}
+
+		close(main.releaseStop)
+		r.wait(t)
+
+		r.ui.mu.Lock()
+		after := slices.Clone(r.ui.views[len(mid):])
+		r.ui.mu.Unlock()
+		sawBackup := false
+		for _, v := range after {
+			if v.Quality == nil && v.FromBackup && v.Device == sd.Name {
+				sawBackup = true
+			}
+		}
+		if !sawBackup {
+			t.Fatalf("never switched to FromBackup after drain")
+		}
+	})
+
+	t.Run("unvoiced backup clears BackupDevice and keeps NoSignal while transcribing", func(t *testing.T) {
+		main := newLive()
+		bk := newLive()
+		r, _ := backupRig(t, &fakeSource{}, func() audio.Source { return describedSource{bk, sd} })
+		r.c.NewSource = func() audio.Source { return describedSource{main, rx} }
+		gate := make(chan struct{})
+		r.asr.block = gate
+
+		r.c.Toggle()
+		bk.ch <- noise(audio.Rate * 3)
+		main.ch <- make([]int16, audio.Rate*3)
+		for d := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+			if _, b, ns := r.c.RecordingDevice(); b == sd.Name && ns {
+				break
+			}
+			if time.Now().After(d) {
+				t.Fatal("never reached NoSignal with backup active")
+			}
+		}
+		r.c.Toggle()
+		for d := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+			r.ui.mu.Lock()
+			v := r.ui.views[len(r.ui.views)-1]
+			r.ui.mu.Unlock()
+			if v.Quality == nil && !v.Started.IsZero() && v.NoSignal && v.BackupDevice == "" && v.Device == rx.Name {
+				break
+			}
+			if time.Now().After(d) {
+				close(gate)
+				r.wait(t)
+				t.Fatalf("last view = %+v; want NoSignal=true, BackupDevice=\"\", Device=%q", v, rx.Name)
+			}
+		}
+		close(gate)
+		r.wait(t)
+	})
+}
+
+// An undescribed backup source (empty device name) must not pair FromBackup=true
+// with the main microphone's name.
+func TestBackupUndescribedDoesNotLabelMainAsBackup(t *testing.T) {
+	rx := audio.TakeInput{Source: "local", Name: "Podium Condenser", UID: "podium-uid", Transport: "usb"}
+	r, _ := backupRig(t, &fakeSource{}, backupOf(speech(audio.Rate*3, 2000)))
+	r.c.NewSource = func() audio.Source {
+		return describedSource{&fakeSource{blocks: [][]int16{make([]int16, audio.Rate*3)}}, rx}
+	}
+	r.take(t)
+	r.ui.mu.Lock()
+	views := slices.Clone(r.ui.views)
+	r.ui.mu.Unlock()
+	for _, v := range views {
+		if v.FromBackup && v.Device == rx.Name {
+			t.Fatalf("undescribed backup labeled main mic as backup: %+v", v)
+		}
+	}
+}
+
+// When the backup fills a Bluetooth warm-up span and then disconnects later
+// while the main microphone records the rest of the take cleanly, nothing is
+// missing: Enter must still send and the take must not be marked incomplete.
+func TestBackupDiesAfterWarmupStillSends(t *testing.T) {
+	pods := audio.TakeInput{Source: "local", Name: "AirPods Pro", UID: "pods-uid", Transport: "blue"}
+	boom := audio.TakeInput{Source: "local", Name: "Boom Mic", UID: "boom-uid", Transport: "usb"}
+	main := newLive()
+	bk := errLiveSource{live: newLive(), err: errors.New("Boom Mic: device stopped delivering audio")}
+	r, base := backupRig(t, &fakeSource{}, func() audio.Source { return describedSource{bk, boom} })
+	r.c.NewSource = func() audio.Source { return describedSource{main, pods} }
+
+	r.c.Toggle()
+	bk.ch <- speech(audio.Rate*2, 2000)
+	for d := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+		if _, b, _ := r.c.RecordingDevice(); b == boom.Name {
+			break
+		}
+		if time.Now().After(d) {
+			t.Fatal("backup never published")
+		}
+	}
+	main.ch <- make([]int16, audio.Rate)
+	main.ch <- tone(audio.Rate*2, 1000)
+	bk.Stop()
+	for d := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+		if _, b, _ := r.c.RecordingDevice(); b == "" {
+			break
+		}
+		if time.Now().After(d) {
+			t.Fatal("backup never cleared after drop")
+		}
+	}
+	main.ch <- tone(audio.Rate*2, 1000)
+	r.c.Enter()
+	r.wait(t)
+
+	if got := r.del.got(); !strings.HasSuffix(got, ";telegram|⏎") {
+		t.Fatalf("delivered = %q, want Enter submitted", got)
+	}
+	if st := state(base); st != "sent/" {
+		t.Fatalf("state = %s, want sent/", st)
+	}
+	if sub := line(base, "deliver").Submit; sub != "ok" {
+		t.Fatalf("deliver.Submit = %q, want ok", sub)
+	}
+	if ui := r.ui.String(); strings.Contains(ui, "录音不完整") {
+		t.Fatalf("unexpected incomplete alert when warm-up was fully covered: %s", ui)
+	}
+}
+
+// A named backup that dies while the take records must clear BackupDevice on
+// the published view as well as RecordingDevice.
+func TestBackupDeathClearsDevice(t *testing.T) {
+	rx := audio.TakeInput{Source: "local", Name: "Podium Condenser", UID: "podium-uid", Transport: "usb"}
+	sd := audio.TakeInput{Source: "local", Name: "Boom Mic", UID: "boom-uid", Transport: "usb"}
+	main := newLive()
+	bk := &endable{fakeSource: fakeSource{blocks: [][]int16{speech(audio.Rate, 2000)}}}
+	r, _ := backupRig(t, &fakeSource{}, func() audio.Source { return describedSource{bk, sd} })
+	r.c.NewSource = func() audio.Source { return describedSource{main, rx} }
+
+	r.c.Toggle()
+	for d := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+		if _, b, _ := r.c.RecordingDevice(); b == sd.Name {
+			break
+		}
+		if time.Now().After(d) {
+			t.Fatal("backup never published")
+		}
+	}
+	bk.end(errors.New("Boom Mic stopped delivering audio"))
+	for d := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+		if _, b, _ := r.c.RecordingDevice(); b == "" {
+			break
+		}
+		if time.Now().After(d) {
+			t.Fatal("backup never cleared after death")
+		}
+	}
+	r.ui.mu.Lock()
+	last := r.ui.views[len(r.ui.views)-1]
+	r.ui.mu.Unlock()
+	if last.BackupDevice != "" {
+		t.Fatalf("view still names dead backup %q", last.BackupDevice)
+	}
+	main.ch <- tone(audio.Rate, 1000)
+	r.c.Toggle()
+	r.wait(t)
+}
+
+// Failure alerts (captureErr and failed ASR chunks) must win over the
+// informational backup-used notice.
+func TestBackupIncompleteAlertWinsOverBackupNotice(t *testing.T) {
+	rx := audio.TakeInput{Source: "local", Name: "Podium Condenser", UID: "podium-uid", Transport: "usb"}
+	sd := audio.TakeInput{Source: "local", Name: "Boom Mic", UID: "boom-uid", Transport: "usb"}
+	r, _ := backupRig(t, &fakeSource{}, func() audio.Source {
+		return describedSource{&fakeSource{blocks: [][]int16{speech(audio.Rate*4, 2000)}}, sd}
+	})
+	r.c.NewSource = func() audio.Source {
+		return describedSource{&fakeSource{blocks: [][]int16{make([]int16, audio.Rate*4)}}, rx}
+	}
+	r.c.WholeMax = time.Second
+	r.c.NewChunker = func() Chunker { return &everyN{n: 2 * audio.Rate} }
+	r.asr.fail = map[int]bool{2: true}
+	r.take(t)
+
+	ui := r.ui.String()
+	if !strings.Contains(ui, "alert:"+MsgIncomplete()) {
+		t.Fatalf("ui = %s; want MsgIncomplete alert", ui)
+	}
+	if strings.Contains(ui, MsgBackupUsed(rx.Name, sd.Name)) {
+		t.Fatalf("backup notice shadowed MsgIncomplete: %s", ui)
+	}
+}
+
+// When the main microphone was heard, the backup fills an earlier dropout and
+// later dies, and the main microphone drops out again, the second dropout is on
+// neither track: the Enter is held.
+func TestBackupPartialDiesBeforeLaterDropoutHolds(t *testing.T) {
+	rx := audio.TakeInput{Source: "local", Name: "Rx", UID: "rx-uid", Transport: "usb"}
+	sd := audio.TakeInput{Source: "local", Name: "Studio", UID: "sd-uid", Transport: "usb"}
+	main := newLive()
+	bk := &endable{fakeSource: fakeSource{blocks: [][]int16{speech(audio.Rate*6, 2000)}}}
+	r, base := backupRig(t, &fakeSource{}, func() audio.Source { return describedSource{bk, sd} })
+	r.c.NewSource = func() audio.Source { return describedSource{main, rx} }
+
+	r.c.Toggle()
+	main.ch <- tone(audio.Rate, 1000)
+	for d := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+		if _, b, _ := r.c.RecordingDevice(); b == sd.Name {
+			break
+		}
+		if time.Now().After(d) {
+			t.Fatal("backup never published")
+		}
+	}
+	main.ch <- make([]int16, audio.Rate*3)
+	main.ch <- tone(audio.Rate*3, 1000)
+	bk.end(errors.New("Studio stopped delivering audio"))
+	for d := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+		if _, b, _ := r.c.RecordingDevice(); b == "" {
+			break
+		}
+		if time.Now().After(d) {
+			t.Fatal("backup never cleared")
+		}
+	}
+	main.ch <- make([]int16, audio.Rate*3)
+	main.ch <- tone(audio.Rate*2, 1000)
+	r.c.Enter()
+	r.wait(t)
+
+	wantHeld(t, r, base, "main backup main main", "录音缺 ")
+}
+
+// When a main WAV write fails after a backup-filled warm-up, MsgSaveFailed
+// must be alerted (never cleared or hidden behind the warm-up message).
+func TestBackupWriteErrorAlertsSaveFailedFirst(t *testing.T) {
+	pods := audio.TakeInput{Source: "local", Name: "AirPods", UID: "pods-uid", Transport: "blue"}
+	sd := audio.TakeInput{Source: "local", Name: "Studio", UID: "sd-uid", Transport: "usb"}
+	main, bk := newLive(), newLive()
+	r, _ := backupRig(t, &fakeSource{}, func() audio.Source { return describedSource{bk, sd} })
+	r.c.NewSource = func() audio.Source { return describedSource{main, pods} }
+
+	r.c.Toggle()
+	bk.ch <- speech(audio.Rate*6, 2000)
+	for d := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+		if _, b, _ := r.c.RecordingDevice(); b == sd.Name {
+			break
+		}
+		if time.Now().After(d) {
+			t.Fatal("backup never published")
+		}
+	}
+	main.ch <- make([]int16, audio.Rate)
+	main.ch <- tone(audio.Rate*2, 1000)
+	for d := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+		r.c.mu.Lock()
+		n := 0
+		if r.c.rec != nil {
+			n = r.c.rec.file.Samples()
+		}
+		r.c.mu.Unlock()
+		if n >= audio.Rate*3 {
+			break
+		}
+		if time.Now().After(d) {
+			t.Fatal("main audio never hit disk")
+		}
+	}
+	r.c.mu.Lock()
+	f := r.c.rec.file
+	r.c.mu.Unlock()
+	_ = f.Close()
+	main.ch <- tone(audio.Rate*2, 1000)
+	r.wait(t)
+
+	ui := r.ui.String()
+	if !strings.Contains(ui, "alert:"+MsgSaveFailed()) {
+		t.Fatalf("ui = %s; want alert %q", ui, MsgSaveFailed())
+	}
+	if strings.Contains(ui, "预热") {
+		t.Fatalf("warm-up flash hid write_error alert: %s", ui)
+	}
+}
+
+// A refine note on a warm-up-filled take is combined with the warm-up flash
+// into one single flash rather than overwriting it.
+func TestBackupWarmupCombinesRefineNote(t *testing.T) {
+	pods := audio.TakeInput{Source: "local", Name: "AirPods Pro", UID: "pods-uid", Transport: "blue"}
+	boom := audio.TakeInput{Source: "local", Name: "Boom Mic", UID: "boom-uid", Transport: "usb"}
+	r, _ := backupRig(t, &fakeSource{}, func() audio.Source {
+		return describedSource{&fakeSource{blocks: [][]int16{speech(audio.Rate*6, 2000)}}, boom}
+	})
+	r.c.NewSource = func() audio.Source {
+		return describedSource{&fakeSource{blocks: [][]int16{make([]int16, audio.Rate), tone(audio.Rate*5, 1000)}}, pods}
+	}
+	r.c.Refine = step(func(_ context.Context, in RefineInput) (string, *store.Event) {
+		return in.Text, &store.Event{Ev: "refine", Edits: []store.RefineEdit{{From: "a", To: "b"}}}
+	})
+	r.take(t)
+
+	ui := r.ui.String()
+	if !strings.Contains(ui, "flash:开头 ") || !strings.Contains(ui, " · a → b") {
+		t.Fatalf("ui = %s; want single combined warm-up + refine flash", ui)
 	}
 }
 

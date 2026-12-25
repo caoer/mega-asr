@@ -80,6 +80,27 @@ func TestClippedRecently(t *testing.T) {
 	}
 }
 
+func TestOverlayLayout(t *testing.T) {
+	for _, c := range []struct {
+		name           string
+		hasWave, warm  bool
+		dev            string
+		hide, centered bool
+	}{
+		{"idle alert with no waveform or device", false, false, "", true, true},
+		{"transcribing with device line", false, false, "麦克风：AirPods Pro", true, false},
+		{"transcribing without device line", false, false, "", true, true},
+		{"recording normal", true, false, "麦克风：Podium Condenser", false, false},
+		{"recording warming", true, true, "麦克风：AirPods Pro", true, false},
+	} {
+		hide, centered := overlayLayout(c.hasWave, c.warm, c.dev)
+		if hide != c.hide || centered != c.centered {
+			t.Errorf("%s: overlayLayout(%v, %v, %q) = (%v, %v), want (%v, %v)",
+				c.name, c.hasWave, c.warm, c.dev, hide, centered, c.hide, c.centered)
+		}
+	}
+}
+
 func TestStopwatchText(t *testing.T) {
 	s := time.Second
 	for _, c := range []struct {

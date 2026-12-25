@@ -54,11 +54,12 @@ func warmingText() string {
 var amber = [3]float64{1.0, 0.72, 0.2}
 
 // Overlay is a borderless, non-activating panel on every Space, over
-// full-screen apps, that ignores the mouse and never becomes key: the
-// recording input's name over a waveform of the last 4 s coloured by signal
-// quality — or, while that input is still waking up, a pulsing "do not speak
-// yet" — a one-line state label, above them the text recognised so far while
-// the engine says it, and a stopwatch line on top while a take transcribes. It is a dark HUD in light and dark mode alike.
+// full-screen apps, that ignores the mouse and never becomes key: a
+// ready-to-show microphone line (shown while recording and transcribing)
+// over a waveform of the last 4 s coloured by signal quality — or, while
+// that input is still waking up, a pulsing "do not speak yet" — a one-line
+// state label, above them the text recognised so far while the engine says
+// it, and a stopwatch line on top while a take transcribes. It is a dark HUD in light and dark mode alike.
 // Methods may be called from any goroutine.
 type Overlay struct {
 	mu      sync.Mutex
@@ -69,18 +70,18 @@ type Overlay struct {
 	hideAt  *time.Timer
 
 	// main thread only
-	panel, text, sub, dev, warm, live objc.ID
-	bars                              [nColours]objc.ID
-	devColor, devWarnColor            uintptr
-	curMain, curSub, curDev, curLive                  string
-	curWarm, curDevWarn, curBarsHide, curMainCenter   bool
+	panel, text, sub, dev, warm, live               objc.ID
+	bars                                            [nColours]objc.ID
+	devColor, devWarnColor                          uintptr
+	curMain, curSub, curDev, curLive                string
+	curWarm, curDevWarn, curBarsHide, curMainCenter bool
 }
 
-// Wave is a recording take as the overlay shows it; the zero Wave shows
-// no waveform.
+// Wave is a recording or transcribing take as the overlay shows it; the zero
+// Wave shows no waveform.
 type Wave struct {
 	Quality    func() []audio.Quality // the waveform; nil: none
-	Device     string                 // the input's name; "" leaves the line empty
+	Device     string                 // ready-to-show microphone line (recording & transcribing); "" leaves the line empty
 	DeviceWarn bool                   // highlight the device line in amber (fallback, no-signal, or backup)
 	Warming    bool                   // the input delivers nothing yet: say so instead of the waveform
 	// Live is the text recognised so far, shown on a line of its own above
@@ -259,7 +260,7 @@ func (o *Overlay) startLocked(front bool) {
 	f.next(v)
 	fr := *f
 	Do(func() {
-		o.render(fr, true)
+		o.render(fr)
 		if front {
 			o.place()
 			send(o.panel, "orderFrontRegardless")
@@ -286,7 +287,7 @@ func (o *Overlay) animate(t *time.Ticker, stop chan struct{}, v view, f *frame) 
 			f.next(v)
 			fr := *f
 			done := make(chan struct{})
-			Do(func() { defer close(done); o.render(fr, v.wave.Quality != nil) })
+			Do(func() { defer close(done); o.render(fr) })
 			select { // never queue frames behind a busy main thread
 			case <-done:
 			case <-stop:
@@ -300,6 +301,7 @@ func (o *Overlay) animate(t *time.Ticker, stop chan struct{}, v view, f *frame) 
 // estimate call) is refreshed once a second.
 type frame struct {
 	q         []audio.Quality
+	hasWave   bool
 	main, sub string
 	dev       string
 	devWarn   bool
@@ -311,8 +313,11 @@ type frame struct {
 }
 
 func (f *frame) next(v view) {
-	if v.wave.Quality != nil {
+	f.hasWave = v.wave.Quality != nil
+	if f.hasWave {
 		f.q = v.wave.Quality()
+	} else {
+		f.q = nil
 	}
 	f.dev, f.devWarn, f.warm = v.wave.Device, v.wave.DeviceWarn, v.wave.Warming
 	f.live = ""
@@ -353,8 +358,8 @@ func warmPulse(t time.Time) float64 {
 
 // render updates the labels, resizing the panel when the live text or the
 // stopwatch line comes or goes, swaps the waveform and the warming text, and redraws the waveform
-// when wave is set.
-func (o *Overlay) render(f frame, wave bool) {
+// when f.hasWave is set.
+func (o *Overlay) render(f frame) {
 	if f.main != o.curMain {
 		setText(o.text, f.main)
 		o.curMain = f.main
@@ -394,14 +399,13 @@ func (o *Overlay) render(f frame, wave bool) {
 		send(o.warm, "setHidden:", !f.warm)
 		o.curWarm = f.warm
 	}
-	hideBars := f.warm || !wave
+	hideBars, centerMain := overlayLayout(f.hasWave, f.warm, f.dev)
 	if hideBars != o.curBarsHide {
 		for _, b := range o.bars {
 			send(b, "setHidden:", hideBars)
 		}
 		o.curBarsHide = hideBars
 	}
-	centerMain := !wave && f.dev == ""
 	if centerMain != o.curMainCenter {
 		y := 4.0
 		if centerMain {
@@ -412,7 +416,7 @@ func (o *Overlay) render(f frame, wave bool) {
 	}
 	if f.warm {
 		send(o.warm, "setOpacity:", float32(f.pulse))
-	} else if wave {
+	} else if f.hasWave {
 		o.draw(f.q) // in the same transaction as the bars' unhiding: no stale frame
 	}
 	send(class("CATransaction"), "commit")

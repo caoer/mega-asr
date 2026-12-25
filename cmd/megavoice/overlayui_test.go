@@ -75,15 +75,18 @@ type fakeOverlay struct {
 	wave    bool
 	dev     string
 	devWarn bool
+	warming bool
 	live    func() string
 	started time.Time
 }
 
 func (o *fakeOverlay) Show(label string, w mac.Wave) {
-	o.label, o.wave, o.dev, o.devWarn, o.live = label, w.Quality != nil, w.Device, w.DeviceWarn, w.Live
+	o.label, o.wave, o.dev, o.devWarn, o.warming, o.live = label, w.Quality != nil, w.Device, w.DeviceWarn, w.Warming, w.Live
 }
 func (o *fakeOverlay) Stopwatch(started time.Time, _ func() time.Duration) { o.started = started }
-func (o *fakeOverlay) Hide()                                               { o.label, o.wave, o.dev, o.devWarn = "", false, "", false }
+func (o *fakeOverlay) Hide() {
+	o.label, o.wave, o.dev, o.devWarn, o.warming = "", false, "", false, false
+}
 
 // fakeClock hands overlayUI timers that fire only when the test says.
 type fakeClock struct {
@@ -227,13 +230,109 @@ func TestOverlayShowsRecordingFallbackAndBackupDevice(t *testing.T) {
 		t.Fatalf("transcribing backup: dev=%q warn=%v wave=%v", ov.dev, ov.devWarn, ov.wave)
 	}
 
-	// Post-delivery backup alert stays for 6 s after view clears.
+	// Post-delivery backup notice stays for 6 s while idle.
 	u.Show(session.View{})
-	u.Alert(session.MsgBackupUsed("Podium Condenser", "Boom Mic"))
+	u.Notice(session.MsgBackupUsed("Podium Condenser", "Boom Mic"))
 	if ov.label != session.MsgBackupUsed("Podium Condenser", "Boom Mic") || ov.dev != "" {
-		t.Fatalf("backup alert: label=%q dev=%q", ov.label, ov.dev)
+		t.Fatalf("backup notice: label=%q dev=%q", ov.label, ov.dev)
 	}
 	if d := clk.expire(t); d != 6*time.Second || ov.label != "" {
-		t.Fatalf("backup alert lasted %v, then label=%q", d, ov.label)
+		t.Fatalf("backup notice lasted %v, then label=%q", d, ov.label)
+	}
+}
+
+// A backup notice never covers a recording take's label, yields immediately to
+// a new recording, a flash (such as a failed mic open), or a failure alert,
+// and when deferred while a take records or an alert is up keeps the newest
+// notice and shows it once idle with no alert up.
+func TestOverlayNoticeYieldsToRecordingAndAlert(t *testing.T) {
+	u, ov, clk := newTestUI()
+	wave := func() []audio.Quality { return nil }
+	backupMsg := session.MsgBackupUsed("Podium Condenser", "Boom Mic")
+	backupMsg2 := session.MsgBackupUsed("Headset", "Studio")
+
+	// Starting a new recording clears a showing backup notice immediately.
+	u.Notice(backupMsg)
+	if ov.label != backupMsg {
+		t.Fatalf("notice not shown: %q", ov.label)
+	}
+	u.Show(session.View{Quality: wave, Device: "Podium Condenser"})
+	if ov.label == backupMsg || !strings.Contains(ov.label, "录音中") {
+		t.Fatalf("new recording covered by notice: label=%q", ov.label)
+	}
+
+	// Notices arriving while another take records or transcribes/refines do not
+	// overwrite its label; the newest is kept and shown once completely idle.
+	u.Notice(backupMsg)
+	u.Notice(backupMsg2)
+	if ov.label == backupMsg || ov.label == backupMsg2 || !strings.Contains(ov.label, "录音中") {
+		t.Fatalf("live recording overwritten by notice: label=%q", ov.label)
+	}
+	u.Show(session.View{Started: time.Now(), Refining: true, EscCancels: true, Send: true, Device: "Podium Condenser"})
+	if ov.label == backupMsg2 || !strings.Contains(ov.label, "转译中") {
+		t.Fatalf("deferred notice covered refining label: %q", ov.label)
+	}
+	// A notice arriving directly while a take is refining is also deferred.
+	u.Notice(backupMsg)
+	if ov.label == backupMsg || !strings.Contains(ov.label, "转译中") {
+		t.Fatalf("notice covered refining take: %q", ov.label)
+	}
+	u.Show(session.View{})
+	if ov.label != backupMsg {
+		t.Fatalf("deferred newest notice did not show when idle: label=%q", ov.label)
+	}
+	if d := clk.expire(t); d != 6*time.Second || ov.label != "" {
+		t.Fatalf("deferred notice lasted %v, then label=%q", d, ov.label)
+	}
+
+	// A Flash (such as a start-refused mic error) replaces a showing Notice at once.
+	u.Notice(backupMsg)
+	if ov.label != backupMsg {
+		t.Fatalf("idle notice not shown: %q", ov.label)
+	}
+	u.Flash("Wireless Microphone RX not connected — no wired mic")
+	if ov.label != "Wireless Microphone RX not connected — no wired mic" {
+		t.Fatalf("flash delayed behind notice: label=%q", ov.label)
+	}
+	if d := clk.expire(t); d != 1500*time.Millisecond || ov.label != "" {
+		t.Fatalf("flash lasted %v, then label=%q", d, ov.label)
+	}
+
+	// A failure alert preempts a showing backup notice immediately (zero delay),
+	// and a notice arriving during an alert shows once the alert finishes.
+	u.Notice(backupMsg)
+	u.Alert(session.MsgUndelivered())
+	if ov.label != session.MsgUndelivered() {
+		t.Fatalf("failure alert delayed behind notice: label=%q", ov.label)
+	}
+	u.Notice(backupMsg2)
+	if ov.label != session.MsgUndelivered() {
+		t.Fatalf("notice interrupted alert: label=%q", ov.label)
+	}
+	if d := clk.expire(t); d != 6*time.Second || ov.label != backupMsg2 {
+		t.Fatalf("after alert (%v): label=%q, want deferred notice %q", d, ov.label, backupMsg2)
+	}
+	if d := clk.expire(t); d != 6*time.Second || ov.label != "" {
+		t.Fatalf("post-alert notice lasted %v, then label=%q", d, ov.label)
+	}
+}
+
+// Once a silent Bluetooth mic hits NoSignal past BluetoothWarmup, Warming is
+// cleared on the overlay so "Mic starting… don't speak yet" does not contradict
+// the backup-recording label.
+func TestOverlayNoSignalSuppressesWarming(t *testing.T) {
+	u, ov, _ := newTestUI()
+	wave := func() []audio.Quality { return nil }
+
+	u.Show(session.View{Quality: wave, Device: "AirPods Pro", Warming: true})
+	if !ov.warming {
+		t.Fatal("warming expected true before NoSignal")
+	}
+	u.Show(session.View{Quality: wave, Device: "AirPods Pro", BackupDevice: "Boom Mic", Warming: true, NoSignal: true})
+	if ov.warming {
+		t.Fatal("warming stayed true after NoSignal fired")
+	}
+	if ov.label != session.MsgNoSignalBackup("AirPods Pro", "Boom Mic") {
+		t.Fatalf("label = %q", ov.label)
 	}
 }
