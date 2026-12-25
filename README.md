@@ -568,7 +568,8 @@ The loop runs without megavoice and relies on five contracts with it. Each is a 
    (a build from before the record logs `session: recording <ts>[ from <device>]; target locked: <app>`).
    `<ts>.events.jsonl` is the take's record: append-only, one JSON object per line, `{"v":1,"at":…,"ev":…}`
    and the ev's fields. `v` on a line is the event format's version, not the take row's schema `v`; `at` is
-   RFC 3339 with milliseconds and offset. The evs: `start` (`trigger`, `tap_at`, `target {kind, pane,
+   RFC 3339 with milliseconds and offset. The evs: `start` (`trigger`, `automatic` — true on iPhone
+   start-on-open, false on tap, absent on Mac and older builds, `tap_at`, `target {kind, pane,
    workspace, app, pid, bundle_id, title}`, `engine`, `model`, `build`, `prev {id, gap_s}`), `mic_live`,
    `no_signal`, `backup_on` (`after_s`), `backup_off` (`after_s`, `why`), `doubao_filter` (`after_s`,
    absent at 0, `source`: from there Doubao heard the phone's take through this noise filter, or as recorded

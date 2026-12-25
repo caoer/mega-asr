@@ -10,7 +10,7 @@ import (
 // The phone's lines, as ios/MegaVoiceKit's StoreEvent writes them, read here.
 func TestPhoneLines(t *testing.T) {
 	base := t.TempDir() + "/20261223-090000"
-	lines := `{"v":1,"at":"2026-12-23T09:00:00.000-08:00","ev":"start","trigger":"tap"}
+	lines := `{"v":1,"at":"2026-12-23T09:00:00.000-08:00","ev":"start","trigger":"keyboard-bg","automatic":true}
 {"v":1,"at":"2026-12-23T09:00:03.000-08:00","ev":"refine","text":"今天去公园","raw":"今天去公司","mode":"edits","provider":"anthropic","edits":[{"from":"公司","to":"公园"}]}
 {"v":1,"at":"2026-12-23T09:01:00.000-08:00","ev":"choice","chars":5,"kind":"pick","via":"keyboard","source":"prerefine","text":"今天去公司"}
 {"v":1,"at":"2026-12-23T09:02:00.000-08:00","ev":"label","kind":"raw","source":"click","text":"今天去公司","note":"模型改错了"}
@@ -21,6 +21,19 @@ func TestPhoneLines(t *testing.T) {
 	evs, err := Read(base)
 	if err != nil || len(evs) != 4 {
 		t.Fatalf("read %d lines: %v", len(evs), err)
+	}
+	if evs[0].Automatic == nil || !*evs[0].Automatic {
+		t.Errorf("start automatic = %v, want true", evs[0].Automatic)
+	}
+	if b, err := json.Marshal(evs[0]); err != nil || !strings.Contains(string(b), `"automatic":true`) {
+		t.Errorf("start marshaled as %s (%v)", b, err)
+	}
+	if b, err := json.Marshal(Event{Ev: "start", Trigger: "tap"}); err != nil || strings.Contains(string(b), `"automatic"`) {
+		t.Errorf("nil automatic should be omitted: %s (%v)", b, err)
+	}
+	manual := false
+	if b, err := json.Marshal(Event{Ev: "start", Trigger: "keyboard-bg", Automatic: &manual}); err != nil || !strings.Contains(string(b), `"automatic":false`) {
+		t.Errorf("manual start marshaled as %s (%v)", b, err)
 	}
 	if got := Prerefine(evs); got != "今天去公司" {
 		t.Errorf("Prerefine = %q", got)

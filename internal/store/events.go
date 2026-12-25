@@ -23,7 +23,7 @@ const atLayout = "2006-01-02T15:04:05.000Z07:00"
 // JSON object per line, {"v":1,"at":…,"ev":…} and the ev's own fields. The
 // ev names and JSON field names are contract I1, read by mega-asr-loop:
 //
-//	start         trigger tap/ctl/replay, tap_at, target, engine, model, build, prev
+//	start         trigger tap/ctl/replay/keyboard/keyboard-bg, automatic (phone: true on start-on-open, false on tap), tap_at, target, engine, model, build, prev
 //	mic_live, no_signal, backup_on
 //	              after_s
 //	doubao_filter after_s (absent at 0), source: from there Doubao heard the
@@ -95,8 +95,9 @@ type Event struct {
 	At time.Time `json:"at"`
 	Ev string    `json:"ev"`
 
-	Trigger string    `json:"trigger,omitempty"`
-	TapAt   time.Time `json:"tap_at"`
+	Trigger   string    `json:"trigger,omitempty"`
+	Automatic *bool     `json:"automatic,omitempty"`
+	TapAt     time.Time `json:"tap_at"`
 	Target  *Target   `json:"target,omitempty"`
 	Engine  string    `json:"engine,omitempty"`
 	Model   string    `json:"model,omitempty"`
