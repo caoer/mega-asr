@@ -32,6 +32,7 @@ type backup struct {
 	device  string // the backup input's display name, when Described
 	samples int
 	first   time.Time // when its first block arrived
+	why     string    // single-line reason when the backup failed or cut out early
 	err     error     // final source/WAV result, read after done closes
 }
 
@@ -121,22 +122,37 @@ func (c *Controller) startBackup(r *take, src audio.Source) *backup {
 			}
 		}
 		var werr error
+		var bkMon audio.Monitor
+		var bkHearing audio.Hearing
+		bkLive := false
 		for s := range ch {
 			if b.samples == 0 && len(s) > 0 {
 				b.first = time.Now()
 				log.Printf("session: %s: backup track%s", name, from)
 				c.note(r, store.Event{Ev: "backup_on", AfterS: seconds(time.Since(r.tapAt)), Source: b.device})
-				if b.device != "" {
-					c.mu.Lock()
-					r.backupDevice = b.device
-					c.updateLocked()
-					c.mu.Unlock()
-				}
 			}
 			if werr = file.Write(s); werr != nil {
 				break
 			}
 			b.samples += len(s)
+			bkMon.Add(s)
+			bkHearing.Add(s)
+			if b.device != "" {
+				live := bkHearing.Heard() && bkMon.Silent() < audio.DeadAfter
+				if live != bkLive {
+					bkLive = live
+					c.mu.Lock()
+					if c.rec == r {
+						if live {
+							r.backupDevice = b.device
+						} else {
+							r.backupDevice = ""
+						}
+						c.updateLocked()
+					}
+					c.mu.Unlock()
+				}
+			}
 		}
 		cerr := file.Close()
 		if cerr != nil {
@@ -156,12 +172,14 @@ func (c *Controller) startBackup(r *take, src audio.Source) *backup {
 		switch {
 		case werr != nil && r.interrupted.Load(): // Interrupt closed the WAV and wrote the take's last lines
 		case werr != nil:
-			off(werr.Error())
+			b.why = werr.Error()
+			off(b.why)
 		case ended: // before the take stopped
 			why := MsgStreamCut()
 			if err := bs.Err(); err != nil {
 				why = err.Error()
 			}
+			b.why = why
 			off(why)
 		}
 		bs.Stop()
@@ -170,6 +188,9 @@ func (c *Controller) startBackup(r *take, src audio.Source) *backup {
 		b.err = errors.Join(werr, cerr, bs.Err())
 		if ended {
 			b.err = errors.Join(b.err, errors.New(MsgStreamCut()))
+		}
+		if b.why == "" && b.err != nil {
+			b.why = b.err.Error()
 		}
 	}()
 	return b
@@ -214,7 +235,7 @@ func (b *backup) closeFile() {
 // little the main track delivered; the main track's chunks already queued
 // are left to the ASR and not read. A cancelled take is judged the same
 // way, for its kept text.
-func (c *Controller) takeBackup(r *take, total int, dead []span) bool {
+func (c *Controller) takeBackup(r *take, total int, dead []span, mainHeard, hadNoSignal bool) bool {
 	b := r.backup
 	if b == nil {
 		return false
@@ -260,12 +281,17 @@ func (c *Controller) takeBackup(r *take, total int, dead []span) bool {
 	log.Printf("session: %s: main track dead in %d spans; decoding %.2f s of the backup track %s in their place", name, len(dead), float64(used)/audio.Rate, b.path)
 	c.mu.Lock()
 	r.fromBackup = true
+	r.backupWhole = !mainHeard
+	r.backupHadNoSignal = hadNoSignal
+	r.backupUsed = samplesDuration(used)
 	if b.device != "" {
 		r.backupDevice = b.device
 	}
 	c.updateLocked()
 	c.mu.Unlock()
 	r.backupComplete = complete && b.err == nil
+	r.backupErr = b.err
+	r.backupWhy = b.why
 	if len(r.chunks) > 0 { // queued while it streamed; their files go with them
 		old, dir := r.chunks, r.dir
 		c.wg.Add(1)

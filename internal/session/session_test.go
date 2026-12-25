@@ -269,8 +269,9 @@ func (u *fakeUI) Show(v View) {
 		u.add("hide")
 	}
 }
-func (u *fakeUI) Flash(m string) { u.note(m); u.add("flash:" + m) }
-func (u *fakeUI) Alert(m string) { u.note(m); u.add("alert:" + m) }
+func (u *fakeUI) Flash(m string)  { u.note(m); u.add("flash:" + m) }
+func (u *fakeUI) Notice(m string) { u.note(m); u.add("notice:" + m) }
+func (u *fakeUI) Alert(m string)  { u.note(m); u.add("alert:" + m) }
 func (u *fakeUI) note(m string) {
 	if u.probe != nil {
 		p := u.probe(m)

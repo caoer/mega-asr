@@ -146,8 +146,8 @@ type View struct {
 	// BackupDevice names the live backup input recording beside the main
 	// track ("Boom Mic"); "" when no backup is active.
 	BackupDevice string
-	// FromBackup is true once a take switched to decoding from its backup
-	// track because the main input had dead spans.
+	// FromBackup is true once a take switched to decoding its whole audio
+	// from its backup track because the main input was never heard.
 	FromBackup bool
 	// Live is what the recording take's stream has recognised so far, any
 	// of it subject to change; nil when its engine does not say (asr.Live).
@@ -209,6 +209,14 @@ type UI interface {
 	Show(v View)
 	Flash(msg string)
 	Alert(msg string)
+}
+
+// Notifier is an optional UI method for a non-blocking informational notice
+// (such as a delivered take rescued by the backup microphone): it stays
+// readable while idle, yields immediately to any Alert or new recording, and
+// is never shown over an active recording.
+type Notifier interface {
+	Notice(msg string)
 }
 
 // Chunker cuts a stream into chunks; audio.Chunker is the real one.
@@ -415,9 +423,14 @@ type take struct {
 	first time.Time
 	// fromBackup: the backup's audio is queued in place of the main track's
 	// dead spans; set on the take's own goroutine before finish.
-	fromBackup     bool
-	backupComplete bool  // every dead span is covered by a healthy backup
-	captureErr     error // final capture result, including a failure discovered during Stop
+	fromBackup        bool
+	backupWhole       bool          // main was never heard: the whole take came from backup
+	backupHadNoSignal bool          // main raised no_signal during the take
+	backupUsed        time.Duration // duration of backup audio spliced into the take
+	backupComplete    bool          // every dead span is covered by a healthy backup
+	backupErr         error         // backup source/WAV error or premature stop
+	backupWhy         string        // single-line reason for backupErr
+	captureErr        error         // final capture result, including a failure discovered during Stop
 	// writeErr: the WAV's failed write, after which no block reached it; set
 	// on the take's own goroutine before finish.
 	writeErr error
@@ -442,25 +455,25 @@ type take struct {
 	logged  chan struct{} // closed once the start line and early are on disk
 
 	// guarded by Controller.mu
-	kind        string    // what stopped it: a stop line's kind
-	via         string    // where the stop came from: a stop line's via ("" a key)
-	recAt       time.Time // when it started recording
-	warming      bool   // a Bluetooth input with no live sample yet (View.Warming)
-	noSignal     bool   // View.NoSignal
-	device       string // View.Device
-	deviceNote   string // View.DeviceNote
-	backupDevice string // View.BackupDevice
-	targetLabel  string // View.Target, once capture is ready
-	send        bool      // press Enter after delivery
-	sealed      bool      // delivery has decided on send
-	delivering  bool
-	refining    bool   // the take waits on the model step's call (View.Refining)
-	heard       string // the text that call works on
-	unrefine    func() // cancels that call; nil when the take does not wait on one
-	skipped     bool   // SkipFrom: the call is dropped and the take goes out as recognised
-	cancelled   bool   // Esc: transcribed and kept as cancelled, never delivered
-	stopAt      time.Time
-	why         string // non-empty when the stream ended on its own
+	kind         string    // what stopped it: a stop line's kind
+	via          string    // where the stop came from: a stop line's via ("" a key)
+	recAt        time.Time // when it started recording
+	warming      bool      // a Bluetooth input with no live sample yet (View.Warming)
+	noSignal     bool      // View.NoSignal
+	device       string    // View.Device
+	deviceNote   string    // View.DeviceNote
+	backupDevice string    // View.BackupDevice
+	targetLabel  string    // View.Target, once capture is ready
+	send         bool      // press Enter after delivery
+	sealed       bool      // delivery has decided on send
+	delivering   bool
+	refining     bool   // the take waits on the model step's call (View.Refining)
+	heard        string // the text that call works on
+	unrefine     func() // cancels that call; nil when the take does not wait on one
+	skipped      bool   // SkipFrom: the call is dropped and the take goes out as recognised
+	cancelled    bool   // Esc: transcribed and kept as cancelled, never delivered
+	stopAt       time.Time
+	why          string // non-empty when the stream ended on its own
 }
 
 // A take's paste state (take.paste).
@@ -1360,8 +1373,8 @@ func MsgNoSignalBackup(main, backup string) string {
 	return l10n.F("无信号 · 备用麦克风录音中（%s）", "No signal · backup recording (%s)", backup)
 }
 
-// MsgBackupUsed is the overlay's post-delivery alert when a take's text came
-// from the backup microphone because the main input had dead spans.
+// MsgBackupUsed is the overlay's post-delivery notice when a whole take's
+// text came from the backup microphone because the main input was never heard.
 func MsgBackupUsed(main, backup string) string {
 	switch {
 	case main != "" && backup != "":
@@ -1371,6 +1384,70 @@ func MsgBackupUsed(main, backup string) string {
 	default:
 		return l10n.T("已改用备用麦克风（主麦无信号）", "Used backup mic (main mic had no signal)")
 	}
+}
+
+// MsgBackupWarmup is the overlay's brief post-delivery flash when the backup
+// microphone only filled a Bluetooth input's initial warm-up while the main
+// microphone recorded the rest of the take.
+func MsgBackupWarmup(main, backup string, d time.Duration) string {
+	sec := d.Seconds()
+	switch {
+	case main != "" && backup != "":
+		return l10n.F("开头 %.1f 秒由 %s 补齐（%s 预热）", "First %.1fs from %s (%s warming up)", sec, backup, main)
+	case backup != "":
+		return l10n.F("开头 %.1f 秒由 %s 补齐（主麦预热）", "First %.1fs from %s (main mic warming up)", sec, backup)
+	default:
+		return l10n.F("开头 %.1f 秒由备用麦补齐（主麦预热）", "First %.1fs from backup mic (main mic warming up)", sec)
+	}
+}
+
+// MsgBackupPartial is the overlay's post-delivery notice when the backup
+// microphone filled a mid-take dropout while the main microphone recorded the
+// rest of the take.
+func MsgBackupPartial(main, backup string, d time.Duration) string {
+	sec := d.Seconds()
+	switch {
+	case main != "" && backup != "":
+		return l10n.F("%.1f 秒片段由 %s 补齐（%s 中途无信号）", "%.1fs filled by %s (%s dropped out)", sec, backup, main)
+	case backup != "":
+		return l10n.F("%.1f 秒片段由 %s 补齐（主麦中途无信号）", "%.1fs filled by %s (main mic dropped out)", sec, backup)
+	default:
+		return l10n.F("%.1f 秒片段由备用麦补齐（主麦中途无信号）", "%.1fs filled by backup mic (main mic dropped out)", sec)
+	}
+}
+
+// MsgStreamEndBackup is the overlay's alert when the main microphone
+// disconnected and ended the take on its own, with the backup microphone
+// supplying either the whole take or its tail.
+func MsgStreamEndBackup(main, backup string, whole bool) string {
+	if whole {
+		switch {
+		case main != "" && backup != "":
+			return l10n.F("%s 断开，录音已自动停止 · 已改用 %s", "%s disconnected, recording stopped · used backup %s", main, backup)
+		case backup != "":
+			return l10n.F("主麦断开，录音已自动停止 · 已改用 %s", "Main mic disconnected, recording stopped · used backup %s", backup)
+		default:
+			return l10n.T("主麦断开，录音已自动停止 · 已改用备用麦", "Main mic disconnected, recording stopped · used backup mic")
+		}
+	}
+	switch {
+	case main != "" && backup != "":
+		return l10n.F("%s 断开，录音已自动停止 · 末尾由 %s 补齐", "%s disconnected, recording stopped · tail from %s", main, backup)
+	case backup != "":
+		return l10n.F("主麦断开，录音已自动停止 · 末尾由 %s 补齐", "Main mic disconnected, recording stopped · tail from %s", backup)
+	default:
+		return l10n.T("主麦断开，录音已自动停止 · 末尾由备用麦补齐", "Main mic disconnected, recording stopped · tail from backup mic")
+	}
+}
+
+// notice delivers a non-blocking informational notice when the UI supports
+// Notifier, falling back to Flash otherwise.
+func (c *Controller) notice(msg string) {
+	if n, ok := c.UI.(Notifier); ok {
+		n.Notice(msg)
+		return
+	}
+	c.UI.Flash(msg)
 }
 
 // stopLocked moves the recording take to the finished queue. kind is what
@@ -1464,6 +1541,7 @@ func (c *Controller) record(r *take, ch <-chan []int16) int {
 	var mon audio.Monitor
 	var dead []span           // where the main track delivered nothing, for the backup
 	noSignal := false         // View.NoSignal
+	hadNoSignal := false      // whether no_signal fired at any point in this take
 	var hearing audio.Hearing // whether the main track was heard
 	var opening audio.Opening // an unpressed take's first SpeechWindow
 	judged := !r.unpressed
@@ -1497,6 +1575,7 @@ func (c *Controller) record(r *take, ch <-chan []int16) int {
 		if on := silent >= deadAfter; on != noSignal {
 			noSignal = on
 			if on {
+				hadNoSignal = true
 				judged := (total + len(s)) / audio.Block // blocks the monitor has judged
 				dead = openSpan(dead, (judged-int(silent/audio.BlockDuration))*audio.Block)
 				log.Printf("session: %s: %s", filepath.Base(r.base), MsgNoSignal())
@@ -1590,7 +1669,8 @@ func (c *Controller) record(r *take, ch <-chan []int16) int {
 		c.note(r, store.Event{Ev: "capture_error", Why: r.captureErr.Error()})
 	}
 	r.backup.stop()
-	if c.takeBackup(r, total, endSpans(dead, total, hearing.Heard(), cut || r.captureErr != nil)) {
+	heard := hearing.Heard()
+	if c.takeBackup(r, total, endSpans(dead, total, heard, cut || r.captureErr != nil), heard, hadNoSignal) {
 		return total
 	}
 	switch {
@@ -1621,12 +1701,16 @@ func Whole(n int, max time.Duration) bool {
 func (c *Controller) finish(r *take, total int) {
 	defer c.done(r)
 	c.mu.Lock()
-	why, cancelled, stopAt, captureErr := r.why, r.cancelled, r.stopAt, r.captureErr
+	kind, why, cancelled, stopAt, captureErr := r.kind, r.why, r.cancelled, r.stopAt, r.captureErr
 	c.mu.Unlock()
+	backupIncomplete := r.fromBackup && r.backupErr != nil
 	if r.backupComplete {
 		captureErr = nil // main-source diagnostics remain in the take's journal
-		why = ""
+		if kind != "stream_end" {
+			why = ""
+		}
 	}
+	incomplete := captureErr != nil || backupIncomplete
 	if r.tee != nil {
 		wav := r.base + ".wav"
 		if audio.TooShort(total) {
@@ -1746,7 +1830,7 @@ func (c *Controller) finish(r *take, total int) {
 	endTarget := func() Target {
 		target := r.target.get()
 		if et, ok := target.(EndTarget); ok {
-			target = et.ForEnd(r.kind == "enter" && failed == 0 && captureErr == nil)
+			target = et.ForEnd(r.kind == "enter" && failed == 0 && !incomplete)
 		}
 		return target
 	}
@@ -1901,7 +1985,7 @@ func (c *Controller) finish(r *take, total int) {
 	de.OK = true
 	log.Printf("session: delivered to %s", target)
 	var serr error
-	if send := c.seal(r); send && failed == 0 && captureErr == nil {
+	if send := c.seal(r); send && failed == 0 && !incomplete {
 		de.Submit = "ok"
 		if serr = deliverer.Submit(target); serr != nil {
 			log.Printf("session: Enter to %s: %v", target, serr)
@@ -1913,14 +1997,14 @@ func (c *Controller) finish(r *take, total int) {
 	c.Record(r.base, de)
 	if errors.Is(serr, ErrUnconfirmedPaste) {
 		c.Record(r.base, store.Event{Ev: "hold", Why: "delivery_cut"})
-	} else if captureErr != nil {
+	} else if incomplete {
 		c.Record(r.base, store.Event{Ev: "hold", Why: "incomplete"})
 	}
 	if r.sink == nil {
 		c.readBack(r.base, de.N, target, out)
 	}
 	c.mu.Lock()
-	mainDev, bkDev, fromBackup := r.device, r.backupDevice, r.fromBackup
+	mainDev, bkDev, fromBackup, backupWhole, backupHadNoSignal, backupUsed := r.device, r.backupDevice, r.fromBackup, r.backupWhole, r.backupHadNoSignal, r.backupUsed
 	c.mu.Unlock()
 	switch {
 	case errors.Is(serr, ErrUnconfirmedPaste):
@@ -1929,15 +2013,22 @@ func (c *Controller) finish(r *take, total int) {
 		c.UI.Alert(MsgNotSent() + serr.Error())
 	case captureErr != nil:
 		c.UI.Alert(l10n.T("录音不完整 · 已粘贴未发送 · ", "Recording incomplete · pasted, not sent · ") + captureErr.Error())
+	case backupIncomplete:
+		msg := r.backupWhy
+		if msg == "" {
+			msg = r.backupErr.Error()
+		}
+		c.UI.Alert(l10n.T("录音不完整 · 已粘贴未发送 · ", "Recording incomplete · pasted, not sent · ") + msg)
 	case failed > 0:
 		c.UI.Alert(MsgIncomplete())
+	case fromBackup && kind == "stream_end" && r.sink == nil:
+		c.UI.Alert(MsgStreamEndBackup(mainDev, bkDev, backupWhole))
+	case fromBackup && backupWhole:
+		c.notice(MsgBackupUsed(mainDev, bkDev))
+	case fromBackup && backupHadNoSignal:
+		c.notice(MsgBackupPartial(mainDev, bkDev, backupUsed))
 	case fromBackup:
-		c.UI.Alert(MsgBackupUsed(mainDev, bkDev))
-		if why != "" {
-			c.UI.Flash(why)
-		} else if note != "" {
-			c.UI.Flash(note)
-		}
+		c.UI.Flash(MsgBackupWarmup(mainDev, bkDev, backupUsed))
 	case why != "":
 		c.UI.Flash(why)
 	case note != "":
@@ -2447,7 +2538,7 @@ func (c *Controller) queueTake(t *take, bg bool, expected ...int) {
 	c.cut(t, s, bg)
 	if len(expected) > 0 && expected[0] > 0 && len(s) != expected[0] {
 		ck := &chunk{t: t, n: len(t.chunks) + 1,
-			err: fmt.Errorf("%s: WAV has %d samples, want %d", t.base+".wav", len(s), expected[0]),
+			err:  fmt.Errorf("%s: WAV has %d samples, want %d", t.base+".wav", len(s), expected[0]),
 			done: make(chan struct{})}
 		close(ck.done)
 		t.chunks = append(t.chunks, ck)
@@ -2536,8 +2627,8 @@ func (c *Controller) updateLocked() {
 		if c.rec == nil {
 			v.Send = t.send
 			v.Target = t.targetLabel
-			v.FromBackup = t.fromBackup
-			if t.fromBackup && t.backupDevice != "" {
+			if t.fromBackup && t.backupWhole && t.backupDevice != "" {
+				v.FromBackup = true
 				v.Device = t.backupDevice
 			} else {
 				v.Device = t.device

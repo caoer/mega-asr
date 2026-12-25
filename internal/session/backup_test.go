@@ -801,9 +801,283 @@ func TestBackupVisibilityAndAlert(t *testing.T) {
 	if !sawFromBackup {
 		t.Fatalf("never saw transcribing view with FromBackup and Device=%q", sd.Name)
 	}
-	wantAlert := "alert:" + MsgBackupUsed(rx.Name, sd.Name)
-	if !strings.Contains(r.ui.String(), wantAlert) {
-		t.Fatalf("ui = %s; want %q", r.ui.String(), wantAlert)
+	wantNotice := "notice:" + MsgBackupUsed(rx.Name, sd.Name)
+	if !strings.Contains(r.ui.String(), wantNotice) {
+		t.Fatalf("ui = %s; want %q", r.ui.String(), wantNotice)
+	}
+}
+
+// A backup input that delivers only digital silence (e.g. denied Microphone
+// grant or a hardware-muted backup) is never published as a live backup device
+// on the view or menu; a live backup that later goes silent for DeadAfter is
+// cleared so the HUD falls back to MsgNoSignal.
+func TestBackupSilentNotPublished(t *testing.T) {
+	rx := audio.TakeInput{Source: "local", Name: "Podium Condenser", UID: "podium-uid", Transport: "usb"}
+	sd := audio.TakeInput{Source: "local", Name: "Boom Mic", UID: "boom-uid", Transport: "usb"}
+	waitFor := func(t *testing.T, what string, cond func() bool) {
+		t.Helper()
+		for d := time.Now().Add(2 * time.Second); !cond(); time.Sleep(time.Millisecond) {
+			if time.Now().After(d) {
+				t.Fatalf("timed out waiting for %s", what)
+			}
+		}
+	}
+
+	t.Run("both microphones silent", func(t *testing.T) {
+		main, bk := newLive(), newLive()
+		r, base := backupRig(t, &fakeSource{}, func() audio.Source { return describedSource{bk, sd} })
+		r.c.NewSource = func() audio.Source { return describedSource{main, rx} }
+
+		r.c.Toggle()
+		bk.ch <- make([]int16, audio.Rate*4)
+		main.ch <- make([]int16, audio.Rate*4)
+		waitFor(t, "main no signal", func() bool { _, _, ns := r.c.RecordingDevice(); return ns })
+
+		dev, b, ns := r.c.RecordingDevice()
+		if dev != rx.Name || b != "" || !ns {
+			t.Fatalf("RecordingDevice = (%q, %q, %v), want (%q, \"\", true)", dev, b, ns, rx.Name)
+		}
+		r.c.Toggle()
+		r.wait(t)
+
+		if state(base) != "empty/" {
+			t.Fatalf("state = %s, want empty/", state(base))
+		}
+		r.ui.mu.Lock()
+		views := slices.Clone(r.ui.views)
+		r.ui.mu.Unlock()
+		for _, v := range views {
+			if v.BackupDevice != "" {
+				t.Fatalf("silent backup published on view: %+v", v)
+			}
+		}
+	})
+
+	t.Run("single pop then silence never publishes backup", func(t *testing.T) {
+		main, bk := newLive(), newLive()
+		r, _ := backupRig(t, &fakeSource{}, func() audio.Source { return describedSource{bk, sd} })
+		r.c.NewSource = func() audio.Source { return describedSource{main, rx} }
+
+		r.c.Toggle()
+		bk.ch <- slices.Concat(tone(audio.Block, 1000), make([]int16, audio.Rate*3))
+		main.ch <- make([]int16, audio.Rate*3)
+		waitFor(t, "main no signal", func() bool { _, _, ns := r.c.RecordingDevice(); return ns })
+
+		if _, b, _ := r.c.RecordingDevice(); b != "" {
+			t.Fatalf("pop-only backup published as %q", b)
+		}
+		r.c.Toggle()
+		r.wait(t)
+	})
+
+	t.Run("live backup goes silent then recovers", func(t *testing.T) {
+		main, bk := newLive(), newLive()
+		r, _ := backupRig(t, &fakeSource{}, func() audio.Source { return describedSource{bk, sd} })
+		r.c.NewSource = func() audio.Source { return describedSource{main, rx} }
+
+		r.c.Toggle()
+		bk.ch <- noise(audio.Rate)
+		waitFor(t, "backup published", func() bool { _, b, _ := r.c.RecordingDevice(); return b == sd.Name })
+
+		main.ch <- make([]int16, audio.Rate*3)
+		waitFor(t, "main no signal", func() bool { _, _, ns := r.c.RecordingDevice(); return ns })
+
+		bk.ch <- make([]int16, audio.Rate*3)
+		waitFor(t, "backup cleared on silence", func() bool { _, b, _ := r.c.RecordingDevice(); return b == "" })
+
+		bk.ch <- speech(audio.Rate, 2000)
+		waitFor(t, "backup republished on signal back", func() bool { _, b, _ := r.c.RecordingDevice(); return b == sd.Name })
+
+		r.c.Toggle()
+		r.wait(t)
+	})
+}
+
+// A cold Bluetooth take whose warm-up is filled by the backup while the
+// headset records the rest of the take must keep naming the headset on the
+// transcribing HUD and flash only the warm-up fill — never claiming the
+// headset had no signal or that the whole take switched to backup.
+func TestBackupBluetoothWarmupDoesNotClaimNoSignal(t *testing.T) {
+	pods := audio.TakeInput{Source: "local", Name: "AirPods Pro", UID: "pods-uid", Transport: "blue"}
+	boom := audio.TakeInput{Source: "local", Name: "Boom Mic", UID: "boom-uid", Transport: "usb"}
+	r, base := backupRig(t, &fakeSource{}, func() audio.Source {
+		return describedSource{&fakeSource{blocks: [][]int16{speech(audio.Rate*6, 2000)}}, boom}
+	})
+	r.c.NewSource = func() audio.Source {
+		return describedSource{&fakeSource{blocks: [][]int16{make([]int16, audio.Rate), tone(audio.Rate*5, 1000)}}, pods}
+	}
+	r.take(t)
+
+	if !strings.HasPrefix(r.del.got(), "telegram|backup main") || line(base, "text").Audio != "backup" {
+		t.Fatalf("delivered=%q text.audio=%q", r.del.got(), line(base, "text").Audio)
+	}
+	if line(base, "no_signal").Ev != "" {
+		t.Fatalf("unexpected no_signal event on Bluetooth warm-up")
+	}
+	r.ui.mu.Lock()
+	views := slices.Clone(r.ui.views)
+	r.ui.mu.Unlock()
+	sawMainTrans := false
+	for _, v := range views {
+		if v.Quality == nil && !v.Started.IsZero() {
+			if v.FromBackup || v.Device == boom.Name {
+				t.Fatalf("transcribing view wrongly blamed backup: %+v", v)
+			}
+			if v.Device == pods.Name {
+				sawMainTrans = true
+			}
+		}
+	}
+	if !sawMainTrans {
+		t.Fatalf("transcribing view never kept main device %q", pods.Name)
+	}
+	ui := r.ui.String()
+	if strings.Contains(ui, MsgBackupUsed(pods.Name, boom.Name)) || strings.Contains(ui, "无信号") || strings.Contains(ui, "no signal") {
+		t.Fatalf("Bluetooth warm-up falsely claimed no signal: %s", ui)
+	}
+	if !strings.Contains(ui, "flash:开头 ") || !strings.Contains(ui, "由 Boom Mic 补齐（AirPods Pro 预热）") {
+		t.Fatalf("ui = %s; want warm-up flash naming Boom Mic and AirPods Pro", ui)
+	}
+}
+
+// A take where the main microphone worked, dropped to digital silence mid-take
+// (raising no_signal), and returned reports only the partial fill rather than
+// claiming the whole take switched to backup.
+func TestBackupPartialMidTakeDropout(t *testing.T) {
+	rx := audio.TakeInput{Source: "local", Name: "Podium Condenser", UID: "podium-uid", Transport: "usb"}
+	sd := audio.TakeInput{Source: "local", Name: "Boom Mic", UID: "boom-uid", Transport: "usb"}
+	r, _ := backupRig(t, &fakeSource{}, func() audio.Source {
+		return describedSource{&fakeSource{blocks: [][]int16{speech(audio.Rate*7, 2000)}}, sd}
+	})
+	r.c.NewSource = func() audio.Source {
+		return describedSource{&fakeSource{blocks: [][]int16{tone(audio.Rate*2, 1000), make([]int16, audio.Rate*3), tone(audio.Rate*2, 1000)}}, rx}
+	}
+	r.take(t)
+
+	ui := r.ui.String()
+	wantNotice := "notice:" + MsgBackupPartial(rx.Name, sd.Name, 3*time.Second)
+	if !strings.Contains(ui, wantNotice) {
+		t.Fatalf("ui = %s; want %q", ui, wantNotice)
+	}
+	if strings.Contains(ui, MsgBackupUsed(rx.Name, sd.Name)) {
+		t.Fatalf("partial dropout claimed whole-take switch: %s", ui)
+	}
+}
+
+type errLiveSource struct {
+	*live
+	err error
+}
+
+func (e errLiveSource) Err() error { return e.err }
+
+// When the main microphone delivers only silence (no capture error) and the
+// backup dies midway, Enter must be withheld, the take marked incomplete, and
+// the alert must report the missing recording rather than claiming a clean
+// backup switch.
+func TestBackupLostMidwayWithholdsEnterAndAlertsIncomplete(t *testing.T) {
+	rx := audio.TakeInput{Source: "local", Name: "Rx", UID: "rx-uid", Transport: "usb"}
+	sd := audio.TakeInput{Source: "local", Name: "Studio", UID: "sd-uid", Transport: "usb"}
+	main := newLive()
+	bk := errLiveSource{live: newLive(), err: errors.New("Studio: device stopped delivering audio")}
+	r, base := backupRig(t, &fakeSource{}, func() audio.Source { return describedSource{bk, sd} })
+	r.c.NewSource = func() audio.Source { return describedSource{main, rx} }
+
+	r.c.Toggle()
+	bk.ch <- speech(audio.Rate*2, 2000)
+	for d := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+		if _, b, _ := r.c.RecordingDevice(); b == sd.Name {
+			break
+		}
+		if time.Now().After(d) {
+			t.Fatal("backup never published")
+		}
+	}
+	main.ch <- make([]int16, audio.Rate*5)
+	for d := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+		if _, _, ns := r.c.RecordingDevice(); ns {
+			break
+		}
+		if time.Now().After(d) {
+			t.Fatal("main never went no-signal")
+		}
+	}
+	bk.Stop()
+	for d := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+		if _, b, _ := r.c.RecordingDevice(); b == "" {
+			break
+		}
+		if time.Now().After(d) {
+			t.Fatal("backup never cleared after drop")
+		}
+	}
+	main.ch <- make([]int16, audio.Rate*5)
+	r.c.Enter()
+	r.wait(t)
+
+	if got := r.del.got(); got != "telegram|backup" {
+		t.Fatalf("delivered = %q, want pasted without Enter", got)
+	}
+	if st := state(base); st != "undelivered/incomplete" {
+		t.Fatalf("state = %s, want undelivered/incomplete", st)
+	}
+	ui := r.ui.String()
+	if !strings.Contains(ui, "alert:录音不完整") || !strings.Contains(ui, "Studio: device stopped delivering audio") {
+		t.Fatalf("ui = %s; want incomplete alert naming backup error", ui)
+	}
+	if strings.Contains(ui, MsgBackupUsed(rx.Name, sd.Name)) {
+		t.Fatalf("incomplete backup emitted clean MsgBackupUsed: %s", ui)
+	}
+}
+
+// When the main microphone disconnects mid-take (stream_end) and the backup
+// covers the tail or whole take, the overlay alerts that the microphone
+// disconnected and recording stopped automatically — never claiming "no signal".
+func TestBackupMainUnpluggedAlertsStreamEnd(t *testing.T) {
+	rx := audio.TakeInput{Source: "local", Name: "Rx", UID: "rx-uid", Transport: "usb"}
+	sd := audio.TakeInput{Source: "local", Name: "Studio", UID: "sd-uid", Transport: "usb"}
+	for _, tc := range []struct {
+		name      string
+		mainAudio []int16
+		whole     bool
+	}{
+		{"live then unplugged", tone(audio.Rate*2, 1000), false},
+		{"unplugged before audio", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			main := errLiveSource{live: newLive(), err: errors.New("Rx: device stopped delivering audio")}
+			bk := newLive()
+			r, base := backupRig(t, &fakeSource{}, func() audio.Source { return describedSource{bk, sd} })
+			r.c.NewSource = func() audio.Source { return describedSource{main, rx} }
+
+			r.c.Toggle()
+			bk.ch <- speech(audio.Rate*4, 2000)
+			for d := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+				if _, b, _ := r.c.RecordingDevice(); b == sd.Name {
+					break
+				}
+				if time.Now().After(d) {
+					t.Fatal("backup never published")
+				}
+			}
+			if len(tc.mainAudio) > 0 {
+				main.ch <- tc.mainAudio
+			}
+			main.Stop()
+			r.wait(t)
+
+			if st := line(base, "stop"); st.Kind != "stream_end" {
+				t.Fatalf("stop = %+v, want stream_end", st)
+			}
+			wantAlert := "alert:" + MsgStreamEndBackup(rx.Name, sd.Name, tc.whole)
+			ui := r.ui.String()
+			if !strings.Contains(ui, wantAlert) {
+				t.Fatalf("ui = %s; want %q", ui, wantAlert)
+			}
+			if strings.Contains(ui, MsgBackupUsed(rx.Name, sd.Name)) {
+				t.Fatalf("stream_end emitted MsgBackupUsed: %s", ui)
+			}
+		})
 	}
 }
 
