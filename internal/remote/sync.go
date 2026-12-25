@@ -25,7 +25,7 @@ const (
 	SyncHeader           = 14 // Includes kind.
 	SyncChunkMax         = 12 * 1024
 	SyncMaxRecord        = SyncHeader + SyncChunkMax
-	SyncMaxFileSize      = 64 << 20 // 64 MiB (>33 min of 16 kHz mono WAV).
+	SyncMaxFileSize      = 1 << 30 // 9 hours of 16 kHz mono WAV; the app can record without a limit.
 )
 
 var (
@@ -82,6 +82,7 @@ type syncAckMsg struct {
 	Path     string `json:"path,omitempty"`
 	Transfer string `json:"transfer,omitempty"`
 	ChunkMax int    `json:"chunk_max,omitempty"`
+	Offset   int64  `json:"offset,omitempty"` // ready: the byte to go on from, to a phone that said resume
 	Code     string `json:"code,omitempty"`
 	Reason   string `json:"reason,omitempty"`
 }
@@ -98,12 +99,23 @@ type syncTransfer struct {
 	written  int64
 	wantSHA  string
 	mtime    time.Time
+	resume   bool // tmp is kept when the transfer breaks off, and the next one goes on from there
+	broke    func(why string, kept bool)
+}
+
+// breakOff ends a transfer whose bytes so far are good: the partial file stays
+// for a phone that can go on from it.
+func (t *syncTransfer) breakOff(why string) {
+	if t.broke != nil {
+		t.broke(why, t.resume)
+	}
+	if t.resume {
+		t.tmp = ""
+	}
+	t.abort()
 }
 
 func (t *syncTransfer) abort() {
-	if t == nil {
-		return
-	}
 	if t.f != nil {
 		_ = t.f.Close()
 		t.f = nil
@@ -192,6 +204,61 @@ func fileMatches(dst string, wantSize int64, wantSHA string) bool {
 	return hex.EncodeToString(h.Sum(nil)) == wantSHA
 }
 
+// partialPath is where the bytes of dst with this hash wait for the rest.
+func partialPath(dst, sha string) string {
+	return filepath.Join(filepath.Dir(dst), ".sync-"+filepath.Base(dst)+"-"+sha[:16]+".part")
+}
+
+// removeOldPartials drops dst's partial files of other contents than keep (the
+// phone's file changed), and any partial untouched for 30 days.
+func removeOldPartials(dst, keep string) {
+	dir := filepath.Dir(dst)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), ".sync-") || !strings.HasSuffix(e.Name(), ".part") {
+			continue
+		}
+		p := filepath.Join(dir, e.Name())
+		if p == keep {
+			continue
+		}
+		old := strings.HasPrefix(e.Name(), ".sync-"+filepath.Base(dst)+"-")
+		if !old {
+			st, err := e.Info()
+			old = err == nil && time.Since(st.ModTime()) > 30*24*time.Hour
+		}
+		if old {
+			_ = os.Remove(p)
+		}
+	}
+}
+
+// openPartial opens the partial file at p for writing after the bytes it
+// holds, and hashes those; one longer than size starts again from 0.
+func openPartial(p string, size int64) (*os.File, hash.Hash, int64, error) {
+	f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err == nil && n > size {
+		h.Reset()
+		n = 0
+		if err = f.Truncate(0); err == nil {
+			_, err = f.Seek(0, io.SeekStart)
+		}
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, 0, err
+	}
+	return f, h, n, nil
+}
+
 func syncDir(path string) {
 	if d, err := os.Open(path); err == nil {
 		_ = d.Sync()
@@ -215,6 +282,7 @@ func commitAtomic(tmp, dst string, mtime time.Time) error {
 
 func (s *Server) syncPut(c *conn, m inMsg) any {
 	errAck := func(code, reason string) syncAckMsg {
+		s.logf("remote: sync of %q from %q refused (%s): %s", m.Path, c.name(), code, reason)
 		return syncAckMsg{Type: "sync_ack", ID: m.ID, Status: "error", Path: m.Path, Code: code, Reason: reason}
 	}
 	if m.ID == "" || len(m.ID) > 128 {
@@ -241,14 +309,29 @@ func (s *Server) syncPut(c *conn, m inMsg) any {
 	root := filepath.Join(s.cfg.SyncDir, SyncDeviceSlug(c.name()))
 	dst := filepath.Join(root, filepath.FromSlash(m.Path))
 
-	c.syncMu.Lock()
-	if c.sync != nil {
-		c.sync.abort()
-		c.sync = nil
+	// One put at a time: two connections of a phone may offer the same file.
+	s.syncOpen.Lock()
+	defer s.syncOpen.Unlock()
+	partial := partialPath(dst, sha)
+	c.dropSync("the phone went on to another file", "")
+	if o := s.syncOwner[partial]; o != nil && o != c {
+		if old := o.dropSync("the phone connected again", partial); old != nil {
+			s.queue(o, syncAckMsg{Type: "sync_ack", ID: old.id, Status: "error", Path: old.rel,
+				Code: "closed", Reason: "another connection goes on with this file"})
+		}
 	}
-	c.syncMu.Unlock()
+	delete(s.syncOwner, partial)
+	for p, o := range s.syncOwner {
+		select {
+		case <-o.done:
+			o.dropSync("connection closed", "")
+			delete(s.syncOwner, p)
+		default:
+		}
+	}
 
 	if fileMatches(dst, m.Size, sha) {
+		removeOldPartials(dst, "")
 		return syncAckMsg{Type: "sync_ack", ID: m.ID, Status: "exists", Path: m.Path}
 	}
 
@@ -282,7 +365,11 @@ func (s *Server) syncPut(c *conn, m inMsg) any {
 		return errAck("io", err.Error())
 	}
 	tid := binary.BigEndian.Uint64(tidBytes[:])
-	f, err := os.CreateTemp(dir, ".sync-*.tmp")
+	removeOldPartials(dst, partial)
+	if !m.Resume {
+		_ = os.Remove(partial)
+	}
+	f, h, have, err := openPartial(partial, m.Size)
 	if err != nil {
 		return errAck("io", err.Error())
 	}
@@ -291,27 +378,63 @@ func (s *Server) syncPut(c *conn, m inMsg) any {
 		transfer: tid,
 		rel:      m.Path,
 		dst:      dst,
-		tmp:      f.Name(),
+		tmp:      partial,
 		f:        f,
-		hash:     sha256.New(),
+		hash:     h,
 		size:     m.Size,
+		written:  have,
 		wantSHA:  sha,
 		mtime:    mtime,
+		resume:   m.Resume,
+	}
+	link := "local"
+	if c.relay {
+		link = "relay"
+	}
+	name := c.name()
+	tr.broke = func(why string, kept bool) {
+		next := "starts again from 0"
+		if kept {
+			next = "goes on from there"
+		}
+		s.logf("remote: sync of %s broke off at %d of %d B from %q (%s): %s; the next one %s",
+			tr.rel, tr.written, tr.size, name, link, why, next)
+	}
+	if have == m.Size {
+		// Every byte had arrived; the connection ended before the file was in place.
+		if hex.EncodeToString(h.Sum(nil)) == sha {
+			if code, err := tr.commit(); err != nil {
+				return errAck(code, err.Error())
+			}
+			s.logf("remote: synced %s (%d B) from %q", m.Path, m.Size, name)
+			return syncAckMsg{Type: "sync_ack", ID: m.ID, Status: "ok", Path: m.Path}
+		}
+		h.Reset()
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			tr.abort()
+			return errAck("io", err.Error())
+		}
+		if err := f.Truncate(0); err != nil {
+			tr.abort()
+			return errAck("io", err.Error())
+		}
+		tr.written, have = 0, 0
 	}
 
 	c.syncMu.Lock()
 	select {
 	case <-c.done:
+		tr.breakOff("connection closed")
 		c.syncMu.Unlock()
-		tr.abort()
 		return errAck("closed", "connection closed")
 	default:
 	}
-	if c.sync != nil {
-		c.sync.abort()
-	}
 	c.sync = tr
 	c.syncMu.Unlock()
+	if s.syncOwner == nil {
+		s.syncOwner = map[string]*conn{}
+	}
+	s.syncOwner[partial] = c
 
 	return syncAckMsg{
 		Type:     "sync_ack",
@@ -320,7 +443,37 @@ func (s *Server) syncPut(c *conn, m inMsg) any {
 		Path:     m.Path,
 		Transfer: fmt.Sprintf("%016x", tid),
 		ChunkMax: SyncChunkMax,
+		Offset:   have,
 	}
+}
+
+// dropSync breaks off the connection's transfer and returns it; with partial,
+// only when it writes that file.
+func (c *conn) dropSync(why, partial string) *syncTransfer {
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+	t := c.sync
+	if t == nil || partial != "" && t.tmp != partial {
+		return nil
+	}
+	t.breakOff(why)
+	c.sync = nil
+	return t
+}
+
+// commit puts the whole, checked file in place.
+func (t *syncTransfer) commit() (code string, err error) {
+	err = errors.Join(t.f.Sync(), t.f.Close())
+	t.f = nil
+	if err == nil {
+		err = commitAtomic(t.tmp, t.dst, t.mtime)
+	}
+	if err != nil {
+		t.abort()
+		return "io", err
+	}
+	t.tmp = ""
+	return "", nil
 }
 
 func (s *Server) feedSync(c *conn, payload []byte) {
@@ -333,6 +486,7 @@ func (s *Server) feedSync(c *conn, payload []byte) {
 	}
 	failLocked := func(code, reason string) {
 		id, rel := tr.id, tr.rel
+		s.logf("remote: sync of %s from %q failed at %d of %d B (%s): %s; the next one starts again from 0", rel, c.name(), tr.written, tr.size, code, reason)
 		tr.abort()
 		c.sync = nil
 		c.syncMu.Unlock()
@@ -348,7 +502,11 @@ func (s *Server) feedSync(c *conn, payload []byte) {
 		return
 	}
 	if int64(chunk.Offset) != tr.written {
-		failLocked("sequence", fmt.Sprintf("offset %d != written %d", chunk.Offset, tr.written))
+		id, rel, why := tr.id, tr.rel, fmt.Sprintf("offset %d != written %d", chunk.Offset, tr.written)
+		tr.breakOff(why)
+		c.sync = nil
+		c.syncMu.Unlock()
+		s.queue(c, syncAckMsg{Type: "sync_ack", ID: id, Status: "error", Path: rel, Code: "sequence", Reason: why})
 		return
 	}
 	if tr.written+int64(len(chunk.Data)) > tr.size {
@@ -367,38 +525,41 @@ func (s *Server) feedSync(c *conn, payload []byte) {
 		c.syncMu.Unlock()
 		return
 	}
-	// Detach transfer before final commit so close() cannot double-remove.
+	c.syncMu.Unlock()
+	s.queue(c, s.finishSync(c, tr))
+}
+
+// finishSync checks the whole file and puts it in place. It holds syncOpen
+// throughout: a second connection of the phone that offers the same file opens
+// the same partial file, and must find it either unfinished or gone.
+func (s *Server) finishSync(c *conn, tr *syncTransfer) syncAckMsg {
+	s.syncOpen.Lock()
+	defer s.syncOpen.Unlock()
+	fail := func(code, reason string) syncAckMsg {
+		s.logf("remote: sync of %s from %q failed at the end (%s): %s", tr.rel, c.name(), code, reason)
+		return syncAckMsg{Type: "sync_ack", ID: tr.id, Status: "error", Path: tr.rel, Code: code, Reason: reason}
+	}
+	c.syncMu.Lock()
+	if c.sync != tr {
+		c.syncMu.Unlock()
+		return fail("closed", "another connection goes on with this file")
+	}
+	// Detached before the commit, so close() cannot remove or keep it.
 	c.sync = nil
 	c.syncMu.Unlock()
+	delete(s.syncOwner, partialPath(tr.dst, tr.wantSHA))
 
 	if tr.written != tr.size {
-		id, rel := tr.id, tr.rel
 		tr.abort()
-		s.queue(c, syncAckMsg{Type: "sync_ack", ID: id, Status: "error", Path: rel, Code: "size", Reason: fmt.Sprintf("got %d bytes, want %d", tr.written, tr.size)})
-		return
+		return fail("size", fmt.Sprintf("got %d bytes, want %d", tr.written, tr.size))
 	}
-	gotSHA := hex.EncodeToString(tr.hash.Sum(nil))
-	if gotSHA != tr.wantSHA {
-		id, rel := tr.id, tr.rel
+	if hex.EncodeToString(tr.hash.Sum(nil)) != tr.wantSHA {
 		tr.abort()
-		s.queue(c, syncAckMsg{Type: "sync_ack", ID: id, Status: "error", Path: rel, Code: "checksum", Reason: "sha256 mismatch"})
-		return
+		return fail("checksum", "sha256 mismatch")
 	}
-	if err := errors.Join(tr.f.Sync(), tr.f.Close()); err != nil {
-		tr.f = nil
-		id, rel := tr.id, tr.rel
-		tr.abort()
-		s.queue(c, syncAckMsg{Type: "sync_ack", ID: id, Status: "error", Path: rel, Code: "io", Reason: err.Error()})
-		return
+	if code, err := tr.commit(); err != nil {
+		return fail(code, err.Error())
 	}
-	tr.f = nil
-	if err := commitAtomic(tr.tmp, tr.dst, tr.mtime); err != nil {
-		id, rel := tr.id, tr.rel
-		tr.abort()
-		s.queue(c, syncAckMsg{Type: "sync_ack", ID: id, Status: "error", Path: rel, Code: "io", Reason: err.Error()})
-		return
-	}
-	tr.tmp = ""
 	s.logf("remote: synced %s (%d B) from %q", tr.rel, tr.size, c.name())
-	s.queue(c, syncAckMsg{Type: "sync_ack", ID: tr.id, Status: "ok", Path: tr.rel})
+	return syncAckMsg{Type: "sync_ack", ID: tr.id, Status: "ok", Path: tr.rel}
 }

@@ -233,6 +233,13 @@
 // SHA-256, commits atomically via rename, preserves mtime, and sends sync_ack
 // "ok". Live audio and commands share the same TLS or E2E relay session.
 //
+// A phone that adds "resume": true to sync_put can go on where a transfer
+// broke off: the Mac keeps the bytes it got beside the file, under the file's
+// name and hash (.sync-<name>-<hash>.part), and "ready" carries "offset", the
+// byte the first record starts at (absent at 0). The hash is of the whole
+// file, so a wrong partial is thrown away at the end and the next transfer
+// starts at 0. A transfer that breaks off is logged with the bytes it had.
+//
 // # What it holds
 //
 // Nobody can make this Mac start, stop or type without a token, and only a

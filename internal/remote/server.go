@@ -172,6 +172,9 @@ type Server struct {
 	lastOwner string
 	lastRef   string // Refining, joined
 
+	syncOpen  sync.Mutex       // one sync_put at a time
+	syncOwner map[string]*conn // by partial file: the connection that last wrote it
+
 	relay    atomic.Pointer[relaySide] // nil while the relay is off
 	relayWhy atomic.Pointer[string]    // why the relay [remote.relay] turns on is not running
 }
@@ -422,6 +425,7 @@ type (
 		Size     int64            `json:"size,omitempty"`      // sync_put
 		SHA256   string           `json:"sha256,omitempty"`    // sync_put
 		MtimeMS  int64            `json:"mtime_ms,omitempty"`  // sync_put
+		Resume   bool             `json:"resume,omitempty"`    // sync_put: this phone can start at sync_ack's offset
 	}
 	refusedMsg struct {
 		Type   string `json:"type"` // refused
@@ -587,7 +591,7 @@ func (c *conn) close(code websocket.StatusCode, reason string, last []byte) {
 		c.streamMu.Unlock()
 		c.syncMu.Lock()
 		if c.sync != nil {
-			c.sync.abort()
+			c.sync.breakOff("connection closed")
 			c.sync = nil
 		}
 		c.syncMu.Unlock()

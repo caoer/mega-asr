@@ -328,13 +328,18 @@ func TestSyncOverE2ERelay(t *testing.T) {
 
 func startServerWithSync(t *testing.T, syncDir string) *Server {
 	t.Helper()
+	return startServerWithSyncLog(t, syncDir, t.Logf)
+}
+
+func startServerWithSyncLog(t *testing.T, syncDir string, logf func(string, ...any)) *Server {
+	t.Helper()
 	s, err := New(Config{
 		Listen:  "127.0.0.1:0",
 		State:   t.TempDir(),
 		Name:    "studio-sync-test",
 		Takes:   &fakeTakes{},
 		SyncDir: syncDir,
-		Logf:    t.Logf,
+		Logf:    logf,
 	})
 	if err != nil {
 		t.Fatal(err)
