@@ -275,3 +275,24 @@ func TestDeviceWatchStopsOnRateChange(t *testing.T) {
 		t.Fatal("format change not checked")
 	}
 }
+
+func TestEffectiveTailBluetoothFloor(t *testing.T) {
+	wired := inputDev{transport: "bltn"}
+	btClassic := inputDev{transport: "blue"}
+	btLE := inputDev{transport: "blea"}
+	if got := effectiveTail(300*time.Millisecond, wired); got != 300*time.Millisecond {
+		t.Fatalf("wired tail = %v, want 300ms", got)
+	}
+	if got := effectiveTail(300*time.Millisecond, btClassic); got != BluetoothTail {
+		t.Fatalf("bt classic tail = %v, want %v", got, BluetoothTail)
+	}
+	if got := effectiveTail(300*time.Millisecond, btLE); got != BluetoothTail {
+		t.Fatalf("bt LE tail = %v, want %v", got, BluetoothTail)
+	}
+	if got := effectiveTail(0, btClassic); got != 0 {
+		t.Fatalf("zero tail = %v, want 0", got)
+	}
+	if got := effectiveTail(time.Second, btClassic); got != time.Second {
+		t.Fatalf("explicit longer tail = %v, want 1s", got)
+	}
+}

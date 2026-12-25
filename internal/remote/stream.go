@@ -85,6 +85,7 @@ func DecodeStreamRecord(b []byte) (StreamRecord, error) {
 type PhoneStream struct {
 	stream       uint64
 	name         string
+	input        *audio.TakeInput
 	mu           sync.Mutex
 	started      bool
 	ended        bool
@@ -102,10 +103,32 @@ var _ audio.Source = (*PhoneStream)(nil)
 var _ audio.Described = (*PhoneStream)(nil)
 
 func NewPhoneStream(stream uint64, device string) *PhoneStream {
-	return &PhoneStream{stream: stream, name: device, chunks: make(chan []int16, 64), done: make(chan struct{})}
+	return NewPhoneStreamWithInput(stream, device, nil)
 }
 
-func (p *PhoneStream) Input() audio.TakeInput { return audio.TakeInput{Source: "phone", Name: p.name} }
+func NewPhoneStreamWithInput(stream uint64, device string, input *audio.TakeInput) *PhoneStream {
+	var inCopy *audio.TakeInput
+	if input != nil {
+		c := *input
+		inCopy = &c
+	}
+	return &PhoneStream{stream: stream, name: device, input: inCopy, chunks: make(chan []int16, 64), done: make(chan struct{})}
+}
+
+func (p *PhoneStream) Input() audio.TakeInput {
+	if p.input == nil {
+		return audio.TakeInput{Source: "phone", Name: p.name}
+	}
+	in := *p.input
+	in.Source = "phone"
+	if in.Host == "" {
+		in.Host = p.name
+	}
+	if in.Name == "" {
+		in.Name = p.name
+	}
+	return in
+}
 
 func (p *PhoneStream) Start(ctx context.Context) (<-chan []int16, error) {
 	p.mu.Lock()

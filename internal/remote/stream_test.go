@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/caoer/mega-asr/internal/audio"
 )
 
 var updateStream = flag.Bool("update-stream", false, "regenerate testdata/stream-records.json")
@@ -318,5 +320,27 @@ func TestPhoneStreamBackpressureAndCancellation(t *testing.T) {
 	drainPhoneStream(t, out)
 	if cancelled.Err() != context.Canceled {
 		t.Fatal(cancelled.Err())
+	}
+}
+
+func TestPhoneStreamInputMetadata(t *testing.T) {
+	plain := NewPhoneStream(7, "Fixture Phone")
+	if got := plain.Input(); got.Source != "phone" || got.Name != "Fixture Phone" || got.Host != "" {
+		t.Fatalf("plain Input = %+v", got)
+	}
+	btHQ := true
+	withMic := NewPhoneStreamWithInput(8, "Fixture Phone", &audio.TakeInput{
+		Source:        "local",
+		Name:          "Headset Mic",
+		UID:           "bt-uid",
+		Transport:     "blue",
+		PortType:      "BluetoothHFP",
+		Channels:      1,
+		SampleRate:    48000,
+		BTHighQuality: &btHQ,
+	})
+	got := withMic.Input()
+	if got.Source != "phone" || got.Host != "Fixture Phone" || got.Name != "Headset Mic" || got.Transport != "blue" || got.SampleRate != 48000 || got.BTHighQuality == nil || !*got.BTHighQuality {
+		t.Fatalf("withMic Input = %+v", got)
 	}
 }

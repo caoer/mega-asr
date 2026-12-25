@@ -120,7 +120,10 @@ type Config struct {
 	// Vocabulary reads the Mac's merged hotwords and corrections for a phone
 	// that asks (vocab): called at each request; nil answers with no_vocab.
 	Vocabulary func() (Vocabulary, error)
-	Logf       func(format string, a ...any) // nil is log.Printf
+	// SyncDir is where paired phones' synced takes land (<SyncDir>/<device-slug>/).
+	// Empty disables phone take sync.
+	SyncDir string
+	Logf    func(format string, a ...any) // nil is log.Printf
 }
 
 // Vocabulary is the Mac's merged hotwords and corrections as a paired phone
@@ -407,13 +410,18 @@ type (
 		Take    string  `json:"take,omitempty"`
 		SentAt  int64   `json:"sent_at,omitempty"`
 		Source  string  `json:"source,omitempty"`
-		Stream  string  `json:"stream,omitempty"`
-		Format  string  `json:"format,omitempty"`
-		LastSeq *uint32 `json:"last_seq,omitempty"`
-		Role     string  `json:"role,omitempty"`      // relay_key
-		Sig      string  `json:"sig,omitempty"`       // relay_key
-		Engine   string  `json:"engine,omitempty"`    // asr_key
-		IfSHA256 string  `json:"if_sha256,omitempty"` // vocab
+		Stream   string           `json:"stream,omitempty"`
+		Format   string           `json:"format,omitempty"`
+		Input    *audio.TakeInput `json:"input,omitempty"` // optional phone mic route metadata on stream start
+		LastSeq  *uint32          `json:"last_seq,omitempty"`
+		Role     string           `json:"role,omitempty"`      // relay_key
+		Sig      string           `json:"sig,omitempty"`       // relay_key
+		Engine   string           `json:"engine,omitempty"`    // asr_key
+		IfSHA256 string           `json:"if_sha256,omitempty"` // vocab
+		Path     string           `json:"path,omitempty"`      // sync_put
+		Size     int64            `json:"size,omitempty"`      // sync_put
+		SHA256   string           `json:"sha256,omitempty"`    // sync_put
+		MtimeMS  int64            `json:"mtime_ms,omitempty"`  // sync_put
 	}
 	refusedMsg struct {
 		Type   string `json:"type"` // refused
@@ -430,6 +438,7 @@ type (
 		Mac    string   `json:"mac"`
 		State  State    `json:"state"`
 		Recent []Recent `json:"recent"`
+		Sync   bool     `json:"sync,omitempty"`
 	}
 	reply struct {
 		Type   string   `json:"type"` // reply
@@ -547,6 +556,8 @@ type conn struct {
 	closing  sync.Once
 	streamMu sync.Mutex
 	stream   *phoneTake
+	syncMu   sync.Mutex
+	sync     *syncTransfer
 }
 
 func newConn(sess Session, relay bool) *conn {
@@ -574,6 +585,12 @@ func (c *conn) close(code websocket.StatusCode, reason string, last []byte) {
 			c.stream.src.fail(errGone)
 		}
 		c.streamMu.Unlock()
+		c.syncMu.Lock()
+		if c.sync != nil {
+			c.sync.abort()
+			c.sync = nil
+		}
+		c.syncMu.Unlock()
 		c.sess.Close(code, reason, last)
 	})
 }
@@ -665,8 +682,11 @@ func (s *Server) loop(ctx context.Context, c *conn) {
 	for {
 		kind, b, err := readRecord(ctx, c.sess)
 		if err == nil && kind != 1 {
-			if kind == StreamKind {
+			switch kind {
+			case StreamKind:
 				c.feedStream(b)
+			case SyncKind:
+				s.feedSync(c, b)
 			}
 			continue
 		}
@@ -697,6 +717,8 @@ func (s *Server) loop(ctx context.Context, c *conn) {
 			s.queue(c, s.asrKey(c, m))
 		case "vocab":
 			s.queue(c, s.vocab(c, m))
+		case "sync_put":
+			s.queue(c, s.syncPut(c, m))
 		default:
 			s.queue(c, s.reply(reply{Type: "reply", ID: m.ID, Code: "bad_request", Reason: l10n.T("不认识的消息：", "Unknown message: ") + m.Type}))
 		}
@@ -866,7 +888,7 @@ func (s *Server) greet(c *conn, m inMsg) (any, *refusedMsg) {
 		name := s.macName()
 		s.mu.Unlock()
 		s.logf("remote: %q connected from %s", p.Name, c.sess.Addr())
-		return helloMsg{Type: "hello", Mac: name, State: s.state(), Recent: s.recent()}, nil
+		return helloMsg{Type: "hello", Mac: name, State: s.state(), Recent: s.recent(), Sync: s.cfg.SyncDir != ""}, nil
 	}
 	return nil, &refusedMsg{"refused", "bad_request", reasonFirst()}
 }

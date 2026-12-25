@@ -31,15 +31,23 @@ type Source interface {
 // machine's input: CoreAudio on a Mac, ALSA on a mic server), "ssh" (arecord
 // on Host), "remote" (a paired mic server) or "file" (a replay of a WAV).
 type TakeInput struct {
-	Source    string `json:"source"`
-	Name      string `json:"name,omitempty"`      // local: the device's display name; remote: the box's name
-	UID       string `json:"uid,omitempty"`       // local on a Mac: the CoreAudio device UID
-	Transport string `json:"transport,omitempty"` // local on a Mac: CoreAudio's transport type, "usb", "bltn", "blue"…
-	Host      string `json:"host,omitempty"`      // ssh: the ssh destination; remote: the box's host:port
-	PCM       string `json:"pcm,omitempty"`       // ssh, local ALSA: the PCM arecord opened
-	Channel   int    `json:"channel"`             // 0 mono; n the n-th channel alone (1..6 on the XVF3800)
-	Note      string `json:"note,omitempty"`      // local: why another device than the pinned one records
-	File      string `json:"file,omitempty"`      // file: the WAV replayed
+	Source            string  `json:"source"`
+	Name              string  `json:"name,omitempty"`                // local: the device's display name; remote: the box's name
+	UID               string  `json:"uid,omitempty"`                 // local on a Mac: the CoreAudio device UID
+	Transport         string  `json:"transport,omitempty"`           // local on a Mac: CoreAudio's transport type, "usb", "bltn", "blue"…
+	PortType          string  `json:"port_type,omitempty"`           // iOS: raw AVAudioSession.Port
+	Host              string  `json:"host,omitempty"`                // ssh: the ssh destination; remote/phone: the host or phone device name
+	PCM               string  `json:"pcm,omitempty"`                 // ssh, local ALSA: the PCM arecord opened
+	Channel           int     `json:"channel"`                       // 0 mono; n the n-th channel alone (1..6 on the XVF3800)
+	Channels          int     `json:"channels,omitempty"`            // hardware input channel count before mono mix
+	SampleRate        float64 `json:"sample_rate,omitempty"`         // hardware capture sample rate in Hz before 16 kHz resampling
+	SessionSampleRate float64 `json:"session_sample_rate,omitempty"` // iOS: AVAudioSession.sampleRate in Hz
+	BTHighQuality     *bool   `json:"bt_high_quality,omitempty"`     // iOS: whether .bluetoothHighQualityRecording was active
+	InputLatencyMS    float64 `json:"input_latency_ms,omitempty"`    // iOS: AVAudioSession.inputLatency in ms
+	IOBufferMS        float64 `json:"io_buffer_ms,omitempty"`        // iOS: AVAudioSession.ioBufferDuration in ms
+	DataSource        string  `json:"data_source,omitempty"`         // iOS: AVAudioSessionDataSourceDescription.dataSourceName
+	Note              string  `json:"note,omitempty"`                // local: why another device than the pinned one records
+	File              string  `json:"file,omitempty"`                // file: the WAV replayed
 }
 
 // Bluetooth reports an input of this Mac on Bluetooth: it starts with up to

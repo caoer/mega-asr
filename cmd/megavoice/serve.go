@@ -451,6 +451,7 @@ func (s *server) startPhones() {
 			return doubaoKey(s.cfg.ASR.Doubao)
 		},
 		Vocabulary: macVocabulary,
+		SyncDir:    filepath.Join(filepath.Dir(s.cfg.Store.Data), "phones"),
 	})
 	if err != nil {
 		s.phonesWhy = l10n.T("iPhone 遥控起不来：", "iPhone Remote couldn't start: ") + err.Error()

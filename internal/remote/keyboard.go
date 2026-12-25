@@ -114,7 +114,7 @@ func (s *Server) startStream(c *conn, m inMsg, via string) error {
 		return Refuse("start_failed", l10n.T("iPhone 连接已断开", "The iPhone disconnected"))
 	default:
 	}
-	src := NewPhoneStream(id, c.name())
+	src := NewPhoneStreamWithInput(id, c.name(), m.Input)
 	take, err := host.StartStream(src, c, via)
 	if err != nil {
 		src.Stop()

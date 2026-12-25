@@ -19,8 +19,9 @@ import (
 func TestMicTakeInput(t *testing.T) {
 	m := &Mic{UID: "podium-condenser", Name: "Podium Condenser", Channel: 3}
 	m.dev = inputDev{uid: "stage-interface", name: "Stage Interface", channels: 4, transport: "usb "}
+	m.sampleRate = 48000
 	m.note = "Podium Condenser not connected — using Stage Interface"
-	want := TakeInput{Source: "local", Name: "Stage Interface", UID: "stage-interface", Transport: "usb", Channel: 3, Note: m.note}
+	want := TakeInput{Source: "local", Name: "Stage Interface", UID: "stage-interface", Transport: "usb", Channel: 3, Channels: 4, SampleRate: 48000, Note: m.note}
 	if got := m.Input(); got != want {
 		t.Errorf("Input = %+v, want %+v", got, want)
 	}

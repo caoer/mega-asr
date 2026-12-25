@@ -22,3 +22,33 @@ func TestTakeInputPerSource(t *testing.T) {
 		}
 	}
 }
+
+func TestTakeInputCaptureMetadataJSON(t *testing.T) {
+	btHQ := true
+	in := TakeInput{
+		Source:            "local",
+		Name:              "AirPods Pro",
+		UID:               "bt-uid",
+		Transport:         "blue",
+		PortType:          "BluetoothHFP",
+		Channel:           0,
+		Channels:          1,
+		SampleRate:        48000,
+		SessionSampleRate: 48000,
+		BTHighQuality:     &btHQ,
+		InputLatencyMS:    4.5,
+		IOBufferMS:        10.0,
+		DataSource:        "Bottom",
+	}
+	b, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got TakeInput
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.SampleRate != 48000 || got.Channels != 1 || got.PortType != "BluetoothHFP" || got.BTHighQuality == nil || !*got.BTHighQuality || got.DataSource != "Bottom" {
+		t.Fatalf("round-trip mismatch: %+v (json: %s)", got, b)
+	}
+}

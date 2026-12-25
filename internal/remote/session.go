@@ -172,7 +172,7 @@ func (r *relaySession) ReadRecord(ctx context.Context) (byte, []byte, error) {
 				r.tear()
 				return 0, nil, err
 			}
-			if kind == e2e.KindJSON || kind == StreamKind {
+			if kind == e2e.KindJSON || kind == StreamKind || kind == SyncKind {
 				return kind, payload, nil
 			}
 			// Reserved kinds are opened, counted, dropped (PROTOCOL.md § 7.4).

@@ -28,7 +28,8 @@ const atLayout = "2006-01-02T15:04:05.000Z07:00"
 //	              after_s
 //	backup_off    after_s, why: the take has no backup track, or lost it
 //	stop          kind tap/enter/cancel/auto/stream_end/write_error/shutdown, why,
-//	              via menu/ctl (absent: a key or the take's own end), dur_s
+//	              via menu/ctl (absent: a key or the take's own end), dur_s,
+//	              tap_at (confirm tap time), tail_ms (ms from confirm tap to capture close)
 //	capture_error why: final capture failure discovered while Stop drained
 //	send_on       Enter during transcription
 //	text          engine, raw_chars, chars, failed_chunks, latency_ms, stream_err,
@@ -93,9 +94,10 @@ type Event struct {
 
 	AfterS float64 `json:"after_s,omitempty"`
 
-	Kind string  `json:"kind,omitempty"`
-	Why  string  `json:"why,omitempty"`
-	DurS float64 `json:"dur_s,omitempty"`
+	Kind   string  `json:"kind,omitempty"`
+	Why    string  `json:"why,omitempty"`
+	DurS   float64 `json:"dur_s,omitempty"`
+	TailMS int     `json:"tail_ms,omitempty"`
 
 	RawChars     int    `json:"raw_chars,omitempty"`
 	Chars        int    `json:"chars,omitempty"`

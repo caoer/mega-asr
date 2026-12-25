@@ -49,6 +49,18 @@ const (
 // bound counts as no signal.
 const BluetoothWarmup = 6 * time.Second
 
+// BluetoothTail is the minimum post-stop tail kept for a Bluetooth input
+// when Mic.Tail is positive: measured AirPods Pro uplink lag reaches ~300 ms
+// (p90), so 300 ms alone clips the final syllable on Bluetooth routes.
+const BluetoothTail = 650 * time.Millisecond
+
+func effectiveTail(tail time.Duration, d inputDev) time.Duration {
+	if tail > 0 && d.bluetooth() && tail < BluetoothTail {
+		return BluetoothTail
+	}
+	return tail
+}
+
 // inputDev is an input device as Mic chooses among them.
 type inputDev struct {
 	id        uint32

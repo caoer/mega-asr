@@ -216,6 +216,23 @@
 // take the LAN path's slots; one more is refused "busy". A watch's request
 // carries one command and gets its reply.
 //
+// # Phone take sync
+//
+// When Config.SyncDir is set, the Mac's hello advertises "sync": true and
+// accepts paired phones' local takes (audio, transcripts, metadata and
+// labels.jsonl) into <SyncDir>/<device-slug>/. The phone offers each file with
+//
+//	{"type":"sync_put","id":"<unique>","path":"utterances/<id>.<ext>|labels.jsonl",
+//	 "size":<bytes>,"sha256":"<64 hex>","mtime_ms":<unix ms>}
+//
+// and the Mac answers sync_ack with status "exists" (already on disk with
+// matching size and SHA-256), "ok" (0-byte file committed), "ready" (with
+// 16-hex transfer id and chunk_max, default 12 KiB), or "error". File bytes
+// follow as binary records of kind 0x03 (transfer_id BE | offset u32 BE |
+// flags | data, bit 0 = last). On the last chunk the Mac verifies size and
+// SHA-256, commits atomically via rename, preserves mtime, and sends sync_ack
+// "ok". Live audio and commands share the same TLS or E2E relay session.
+//
 // # What it holds
 //
 // Nobody can make this Mac start, stop or type without a token, and only a

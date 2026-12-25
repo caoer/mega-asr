@@ -379,7 +379,7 @@ func (s *Server) phoneHandshake(r *relaySide, sid wire.SID, held *relayPeer, msg
 		refused = &refusedMsg{"refused", "busy", reasonBusy()}
 	default:
 		var keys *e2e.Session
-		out, keys, err = o.Reply(encode(helloMsg{Type: "hello", Mac: s.macName(), State: st, Recent: recent}))
+		out, keys, err = o.Reply(encode(helloMsg{Type: "hello", Mac: s.macName(), State: st, Recent: recent, Sync: s.cfg.SyncDir != ""}))
 		if err == nil {
 			rs = newRelaySession(r.Link, sid, keys)
 			// held until the hello is out: a revoke meanwhile seals its

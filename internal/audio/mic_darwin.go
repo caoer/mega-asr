@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,10 +18,11 @@ import (
 )
 
 type micState struct {
-	mu      sync.Mutex
-	started bool
-	dev     inputDev
-	note    string
+	mu         sync.Mutex
+	started    bool
+	dev        inputDev
+	sampleRate float64
+	note       string
 	e       error
 	id      uintptr
 	proc    uintptr
@@ -139,7 +141,7 @@ func (m *Mic) Start(ctx context.Context) (<-chan []int16, error) {
 	if rate <= 0 {
 		return nil, fmt.Errorf("%s reports no sample rate", d.name)
 	}
-	m.dev, m.note = d, note
+	m.dev, m.note, m.sampleRate = d, note, math.Round(rate)
 	m.raw = make(chan []float32, 1024) // ≈ 10 s of 512-frame blocks
 	m.id = micSeq.Add(1)
 	mics.Store(m.id, m)
@@ -186,11 +188,13 @@ func (m *Mic) Start(ctx context.Context) (<-chan []int16, error) {
 	return out, nil
 }
 
-// Stop keeps the device streaming for Tail, then closes it; the channel
-// closes once what it delivered has been drained.
+// Stop keeps the device streaming for Tail (at least BluetoothTail on a
+// Bluetooth input), then closes it; the channel closes once what it
+// delivered has been drained.
 func (m *Mic) Stop() {
 	m.mu.Lock()
 	done := m.done
+	tail := effectiveTail(m.Tail, m.dev)
 	m.mu.Unlock()
 	if done == nil || m.stopReq.Swap(true) {
 		return
@@ -198,7 +202,7 @@ func (m *Mic) Stop() {
 	select {
 	case <-done: // the stream already ended on its own
 		return
-	case <-time.After(m.Tail):
+	case <-time.After(tail):
 	}
 	m.halt(nil)
 }
@@ -340,12 +344,22 @@ func (m *Mic) Device() string {
 	return m.dev.name
 }
 
-// Input is the device Start opened: its name, UID and transport, the
-// channel recorded, and the fallback note when the pinned device was absent.
+// Input is the device Start opened: its name, UID, transport, hardware
+// channel count and capture sample rate, the channel recorded, and the
+// fallback note when the pinned device was absent.
 func (m *Mic) Input() TakeInput {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return TakeInput{Source: "local", Name: m.dev.name, UID: m.dev.uid, Transport: strings.TrimSpace(m.dev.transport), Channel: m.Channel, Note: m.note}
+	return TakeInput{
+		Source:     "local",
+		Name:       m.dev.name,
+		UID:        m.dev.uid,
+		Transport:  strings.TrimSpace(m.dev.transport),
+		Channel:    m.Channel,
+		Channels:   m.dev.channels,
+		SampleRate: m.sampleRate,
+		Note:       m.note,
+	}
 }
 
 // micProc runs on Core Audio's IO thread: it copies one mono block out and

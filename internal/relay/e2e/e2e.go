@@ -49,6 +49,7 @@ const (
 const (
 	KindJSON  byte = 0x01
 	KindAudio byte = 0x02
+	KindSync  byte = 0x03
 )
 
 var (
