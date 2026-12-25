@@ -30,8 +30,13 @@ const atLayout = "2006-01-02T15:04:05.000Z07:00"
 //	              take through this noise filter (SteadyNoiseFilter.name), or,
 //	              at off, as recorded again (phone). The filter ran on the
 //	              samples up to off alone and was flushed there. The WAV is
-//	              always as recorded, and a text line whose engine is not
-//	              doubao was recognised from it, unfiltered
+//	              always as recorded; recognised from it, unfiltered, are a
+//	              text line whose engine is not doubao, every retranscribe, and
+//	              a doubao text line after a recover without kind saved, unless
+//	              it has stream_err or failed_chunks: then it is what the
+//	              stream gave live, with failed_chunks at times followed by
+//	              words the device recognised from the WAV
+//	input_changed source: the microphone the take goes on with (phone)
 //	backup_off    after_s, why: the take has no backup track, or lost it
 //	stop          kind tap/enter/cancel/auto/stream_end/write_error/shutdown, why,
 //	              via menu/ctl (absent: a key or the take's own end), dur_s,
