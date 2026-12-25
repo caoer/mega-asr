@@ -560,7 +560,8 @@ func computerName() string {
 func (s *server) menu() *meetMenu {
 	m := meetMenuOf(s.opts, s.cfg, func() voiceTake {
 		_, id, d, owner := s.ctrl.Published()
-		return voiceTake{ID: id, Recording: id != "", Elapsed: d, Stream: owner == session.OwnerStream}
+		dev, bk, noSig := s.ctrl.RecordingDevice()
+		return voiceTake{ID: id, Recording: id != "", Elapsed: d, Stream: owner == session.OwnerStream, Device: dev, BackupDevice: bk, NoSignal: noSig}
 	}, func() int { return int(s.undelivered.Load()) }, s.listening)
 	m.release = s.releaseLineNow
 	m.wechat = s.wechat

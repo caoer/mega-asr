@@ -136,9 +136,19 @@ type View struct {
 	// for audio.DeadAfter (audio.BluetoothWarmup while warming) up to now; it
 	// holds until a live block arrives.
 	NoSignal bool
-	// Device names the recording take's input ("Handheld BT"); "" when the
-	// source does not say.
+	// Device names the recording take's input ("Handheld BT"), or the
+	// transcribing take's input while nothing records; "" when the source
+	// does not say.
 	Device string
+	// DeviceNote is non-empty when the input is a fallback because the
+	// pinned device was not connected.
+	DeviceNote string
+	// BackupDevice names the live backup input recording beside the main
+	// track ("Boom Mic"); "" when no backup is active.
+	BackupDevice string
+	// FromBackup is true once a take switched to decoding from its backup
+	// track because the main input had dead spans.
+	FromBackup bool
 	// Live is what the recording take's stream has recognised so far, any
 	// of it subject to change; nil when its engine does not say (asr.Live).
 	// It is for showing only: the take delivers its final text alone.
@@ -435,10 +445,12 @@ type take struct {
 	kind        string    // what stopped it: a stop line's kind
 	via         string    // where the stop came from: a stop line's via ("" a key)
 	recAt       time.Time // when it started recording
-	warming     bool      // a Bluetooth input with no live sample yet (View.Warming)
-	noSignal    bool      // View.NoSignal
-	device      string    // View.Device
-	targetLabel string    // View.Target, once capture is ready
+	warming      bool   // a Bluetooth input with no live sample yet (View.Warming)
+	noSignal     bool   // View.NoSignal
+	device       string // View.Device
+	deviceNote   string // View.DeviceNote
+	backupDevice string // View.BackupDevice
+	targetLabel  string // View.Target, once capture is ready
 	send        bool      // press Enter after delivery
 	sealed      bool      // delivery has decided on send
 	delivering  bool
@@ -677,7 +689,10 @@ type published struct {
 	waits bool   // Waiting
 	// refining: the takes waiting on the model step's call that a skip may
 	// still end (Refining), oldest first
-	refining []string
+	refining     []string
+	device       string // the recording take's main input name
+	backupDevice string // the recording take's live backup input name
+	noSignal     bool   // the recording take's main input is digitally silent
 }
 
 func (c *Controller) published() published {
@@ -728,6 +743,14 @@ func (c *Controller) Recording() (id string, d time.Duration, ok bool) {
 		return "", 0, false
 	}
 	return p.id, time.Since(p.recAt), true
+}
+
+// RecordingDevice reports the recording take's main input name, live backup
+// input name, and whether the main input currently has no signal. It never
+// waits for the controller's mutex.
+func (c *Controller) RecordingDevice() (device, backup string, noSignal bool) {
+	p := c.published()
+	return p.device, p.backupDevice, p.noSignal
 }
 
 // Enter handles a Return the key tap took from the app: while a take records
@@ -1179,31 +1202,32 @@ func (c *Controller) startWithLocked(trigger string, tapAt time.Time, src audio.
 		c.UI.Alert(MsgSaveFailed())
 		return fmt.Errorf("%s: %w", MsgSaveFailed(), err)
 	}
-	bt, device := false, ""
+	bt, device, deviceNote := false, "", ""
 	if d, ok := src.(audio.Described); ok {
 		in := d.Input()
-		bt, device = in.Bluetooth(), in.DeviceName()
+		bt, device, deviceNote = in.Bluetooth(), in.DeviceName(), in.Note
 		if err := c.Store.SaveInput(file.Base(), in); err != nil {
 			log.Printf("session: %s.input.json: %v", file.Base(), err)
 		}
 	}
 	r := &take{
-		target:    target,
-		sink:      sink,
-		tapAt:     tapAt,
-		logged:    make(chan struct{}),
-		src:       src,
-		levels:    audio.NewLevels(200, audio.FloorBlocks),
-		file:      file,
-		chunker:   c.newChunker(),
-		base:      file.Base(),
-		dir:       filepath.Join(c.chunkDir(), filepath.Base(file.Base())),
-		turn:      c.last,
-		next:      make(chan struct{}),
-		warming:   bt,
-		device:    device,
-		recAt:     time.Now(),
-		unpressed: unpressed,
+		target:     target,
+		sink:       sink,
+		tapAt:      tapAt,
+		logged:     make(chan struct{}),
+		src:        src,
+		levels:     audio.NewLevels(200, audio.FloorBlocks),
+		file:       file,
+		chunker:    c.newChunker(),
+		base:       file.Base(),
+		dir:        filepath.Join(c.chunkDir(), filepath.Base(file.Base())),
+		turn:       c.last,
+		next:       make(chan struct{}),
+		warming:    bt,
+		device:     device,
+		deviceNote: deviceNote,
+		recAt:      time.Now(),
+		unpressed:  unpressed,
 	}
 	if c.Stream != nil {
 		r.stream = c.Stream.Open()
@@ -1325,6 +1349,28 @@ func (c *Controller) note(r *take, e store.Event) {
 // take carries on; the backup track, when there is one, keeps the speech.
 func MsgNoSignal() string {
 	return l10n.T("无信号 — 麦克风只送来静音 · 录音继续", "No signal: the mic sends only silence · still recording")
+}
+
+// MsgNoSignalBackup is the overlay's notice while the main input delivers
+// digital silence and a backup microphone is actively recording beside it.
+func MsgNoSignalBackup(main, backup string) string {
+	if main != "" {
+		return l10n.F("%s 无信号 · 备用麦克风录音中", "%s no signal · backup recording", main)
+	}
+	return l10n.F("无信号 · 备用麦克风录音中（%s）", "No signal · backup recording (%s)", backup)
+}
+
+// MsgBackupUsed is the overlay's post-delivery alert when a take's text came
+// from the backup microphone because the main input had dead spans.
+func MsgBackupUsed(main, backup string) string {
+	switch {
+	case main != "" && backup != "":
+		return l10n.F("已改用 %s（%s 无信号）", "Used backup %s (%s had no signal)", backup, main)
+	case backup != "":
+		return l10n.F("已改用备用麦 %s（主麦无信号）", "Used backup %s (main mic had no signal)", backup)
+	default:
+		return l10n.T("已改用备用麦克风（主麦无信号）", "Used backup mic (main mic had no signal)")
+	}
 }
 
 // stopLocked moves the recording take to the finished queue. kind is what
@@ -1873,6 +1919,9 @@ func (c *Controller) finish(r *take, total int) {
 	if r.sink == nil {
 		c.readBack(r.base, de.N, target, out)
 	}
+	c.mu.Lock()
+	mainDev, bkDev, fromBackup := r.device, r.backupDevice, r.fromBackup
+	c.mu.Unlock()
 	switch {
 	case errors.Is(serr, ErrUnconfirmedPaste):
 		c.UI.Alert(msgUnconfirmedSend())
@@ -1882,6 +1931,13 @@ func (c *Controller) finish(r *take, total int) {
 		c.UI.Alert(l10n.T("录音不完整 · 已粘贴未发送 · ", "Recording incomplete · pasted, not sent · ") + captureErr.Error())
 	case failed > 0:
 		c.UI.Alert(MsgIncomplete())
+	case fromBackup:
+		c.UI.Alert(MsgBackupUsed(mainDev, bkDev))
+		if why != "" {
+			c.UI.Flash(why)
+		} else if note != "" {
+			c.UI.Flash(note)
+		}
 	case why != "":
 		c.UI.Flash(why)
 	case note != "":
@@ -2429,6 +2485,7 @@ func (c *Controller) updateLocked() {
 	p := &published{takes: c.rec != nil || len(c.finished) > 0, phase: st, owner: owner, keys: keys, waits: waits, refining: refining}
 	if c.rec != nil {
 		p.id, p.recAt = filepath.Base(c.rec.base), c.rec.recAt
+		p.device, p.backupDevice, p.noSignal = c.rec.device, c.rec.backupDevice, c.rec.noSignal
 	}
 	c.pub.Store(p)
 	if p.takes {
@@ -2448,6 +2505,8 @@ func (c *Controller) updateLocked() {
 		v.Warming = c.rec.warming
 		v.NoSignal = c.rec.noSignal
 		v.Device = c.rec.device
+		v.DeviceNote = c.rec.deviceNote
+		v.BackupDevice = c.rec.backupDevice
 		v.Target = c.rec.targetLabel
 		v.Send = c.rec.send
 		if l, ok := c.rec.stream.(asr.Live); ok {
@@ -2477,6 +2536,13 @@ func (c *Controller) updateLocked() {
 		if c.rec == nil {
 			v.Send = t.send
 			v.Target = t.targetLabel
+			v.FromBackup = t.fromBackup
+			if t.fromBackup && t.backupDevice != "" {
+				v.Device = t.backupDevice
+			} else {
+				v.Device = t.device
+				v.DeviceNote = t.deviceNote
+			}
 		}
 		takes := slices.Clone(c.finished) // every one of them is ahead in the ASR queue
 		v.Estimate = func() time.Duration {
@@ -2487,7 +2553,7 @@ func (c *Controller) updateLocked() {
 			return c.est.left(p)
 		}
 	}
-	if k := (viewKey{c.rec, v.Warming, v.NoSignal, v.Started, v.Send, v.Target, v.Delivering, v.Refining, v.EscCancels}); k != c.shown {
+	if k := (viewKey{c.rec, v.Warming, v.NoSignal, v.Device, v.DeviceNote, v.BackupDevice, v.FromBackup, v.Started, v.Send, v.Target, v.Delivering, v.Refining, v.EscCancels}); k != c.shown {
 		c.shown = k
 		c.UI.Show(v)
 	}
@@ -2514,15 +2580,19 @@ func phaseOf(rec *take, live []*take) State {
 
 // viewKey is what makes one View differ from another.
 type viewKey struct {
-	rec        *take
-	warming    bool
-	noSignal   bool
-	started    time.Time
-	send       bool
-	target     string
-	delivering bool
-	refining   bool
-	escCancels bool
+	rec          *take
+	warming      bool
+	noSignal     bool
+	device       string
+	deviceNote   string
+	backupDevice string
+	fromBackup   bool
+	started      time.Time
+	send         bool
+	target       string
+	delivering   bool
+	refining     bool
+	escCancels   bool
 }
 
 func (c *Controller) newChunker() Chunker {

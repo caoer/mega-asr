@@ -55,7 +55,7 @@ type Row struct {
 }
 
 // Match is where a search found its query in a take: the text it was in
-// (delivered, raw, an engine's name, retranscription <n>, deliver <n>) and
+// (delivered, raw, an engine's name, retranscription <n>, live <n>, deliver <n>) and
 // the query with the text around it.
 type Match struct {
 	Source string `json:"source"`
@@ -74,8 +74,9 @@ type Take struct {
 	Prerefine string           `json:"prerefine,omitempty"`
 	Answers   []Answer         `json:"answers"`
 	Events    []store.Event    `json:"events"`
-	Input     *audio.TakeInput `json:"input"`
-	Files     []string         `json:"files"`
+	Input        *audio.TakeInput `json:"input"`
+	BackupDevice string           `json:"backup_device,omitempty"` // the backup input's name, from backup/<id>.input.json or backup_on
+	Files        []string         `json:"files"`
 	Track     string           `json:"track"` // main or backup: the WAV the text came from, which the player plays
 	Label     *compare.Row     `json:"label"` // the take's label: its last row in the label file; null: none, or cleared
 }
@@ -83,7 +84,7 @@ type Take struct {
 // Answer is one engine's text for a take: from its compare record, or a
 // re-transcription from its record's retranscribe lines.
 type Answer struct {
-	Source    string `json:"source"` // compare or retranscription
+	Source    string `json:"source"` // compare, retranscription, or live
 	Engine    string `json:"engine"`
 	N         int    `json:"n,omitempty"`
 	Model     string `json:"model,omitempty"`
@@ -604,6 +605,16 @@ func read(dir, id string) (Take, []text) {
 	if in, err := store.LoadInput(base); err == nil {
 		t.Input, t.Device = &in, in.DeviceName()
 	}
+	if bin, err := store.LoadInput(filepath.Join(dir, store.BackupDir, id)); err == nil {
+		t.BackupDevice = bin.DeviceName()
+	} else {
+		for _, e := range evs {
+			if e.Ev == "backup_on" && e.Source != "" {
+				t.BackupDevice = e.Source
+				break
+			}
+		}
+	}
 
 	var texts []text
 	add := func(source, s string) {
@@ -633,9 +644,15 @@ func read(dir, id string) (Take, []text) {
 	for _, e := range evs {
 		switch e.Ev {
 		case "retranscribe":
-			t.Answers = append(t.Answers, Answer{Source: "retranscription", Engine: e.Engine, N: e.N, Model: e.Model, Text: e.Text, Raw: e.Raw, LatencyMS: e.LatencyMS, Err: e.Err})
-			add(fmt.Sprintf("retranscription %d", e.N), e.Text)
-			add(fmt.Sprintf("retranscription %d", e.N), e.Raw)
+			src := "retranscription"
+			tag := fmt.Sprintf("retranscription %d", e.N)
+			if e.Source == "live" {
+				src = "live"
+				tag = fmt.Sprintf("live %d", e.N)
+			}
+			t.Answers = append(t.Answers, Answer{Source: src, Engine: e.Engine, N: e.N, Model: e.Model, Text: e.Text, Raw: e.Raw, LatencyMS: e.LatencyMS, Err: e.Err})
+			add(tag, e.Text)
+			add(tag, e.Raw)
 		case "deliver":
 			add(fmt.Sprintf("deliver %d", e.N), e.Text)
 		}

@@ -68,20 +68,22 @@ func TestOverlaySaysRefining(t *testing.T) {
 }
 
 // fakeOverlay keeps what the overlay shows: the label, "" once hidden,
-// whether a waveform is drawn under it, the live text and where the
-// stopwatch counts from.
+// whether a waveform is drawn under it, the device line and warning flag,
+// the live text and where the stopwatch counts from.
 type fakeOverlay struct {
 	label   string
 	wave    bool
+	dev     string
+	devWarn bool
 	live    func() string
 	started time.Time
 }
 
 func (o *fakeOverlay) Show(label string, w mac.Wave) {
-	o.label, o.wave, o.live = label, w.Quality != nil, w.Live
+	o.label, o.wave, o.dev, o.devWarn, o.live = label, w.Quality != nil, w.Device, w.DeviceWarn, w.Live
 }
 func (o *fakeOverlay) Stopwatch(started time.Time, _ func() time.Duration) { o.started = started }
-func (o *fakeOverlay) Hide()                                               { o.label, o.wave = "", false }
+func (o *fakeOverlay) Hide()                                               { o.label, o.wave, o.dev, o.devWarn = "", false, "", false }
 
 // fakeClock hands overlayUI timers that fire only when the test says.
 type fakeClock struct {
@@ -188,5 +190,50 @@ func TestOverlayNoSignalLastsWhileSilent(t *testing.T) {
 	u.Show(session.View{Quality: wave})
 	if ov.label == session.MsgNoSignal() || ov.label == "" {
 		t.Fatalf("signal back: label %q, want the recording label", ov.label)
+	}
+}
+
+func TestOverlayShowsRecordingFallbackAndBackupDevice(t *testing.T) {
+	u, ov, clk := newTestUI()
+	wave := func() []audio.Quality { return nil }
+
+	// Normal recording: crisp non-warning device line.
+	u.Show(session.View{Quality: wave, Device: "Podium Condenser"})
+	if ov.dev != "麦克风：Podium Condenser" || ov.devWarn {
+		t.Fatalf("normal: dev=%q warn=%v", ov.dev, ov.devWarn)
+	}
+
+	// Pinned mic absent: amber device line names both active and missing mic.
+	u.Show(session.View{Quality: wave, Device: "Built-in Microphone", DeviceNote: "Podium Condenser not connected — using Built-in Microphone"})
+	if ov.dev != "麦克风：Built-in Microphone（Podium Condenser 未连接）" || !ov.devWarn {
+		t.Fatalf("fallback: dev=%q warn=%v", ov.dev, ov.devWarn)
+	}
+
+	// No signal without backup: amber device line + existing MsgNoSignal label.
+	u.Show(session.View{Quality: wave, Device: "Podium Condenser", NoSignal: true})
+	if ov.dev != "麦克风：Podium Condenser（无信号）" || !ov.devWarn || ov.label != session.MsgNoSignal() {
+		t.Fatalf("no-signal alone: dev=%q warn=%v label=%q", ov.dev, ov.devWarn, ov.label)
+	}
+
+	// No signal with backup active: amber backup line + backup recording label.
+	u.Show(session.View{Quality: wave, Device: "Podium Condenser", BackupDevice: "Boom Mic", NoSignal: true})
+	if ov.dev != "备用：Boom Mic（主麦无信号）" || !ov.devWarn || ov.label != session.MsgNoSignalBackup("Podium Condenser", "Boom Mic") {
+		t.Fatalf("no-signal backup: dev=%q warn=%v label=%q", ov.dev, ov.devWarn, ov.label)
+	}
+
+	// Transcribing after switching to backup: amber backup device stays visible.
+	u.Show(session.View{Started: time.Now(), Device: "Boom Mic", FromBackup: true})
+	if ov.dev != "备用：Boom Mic" || !ov.devWarn || ov.wave {
+		t.Fatalf("transcribing backup: dev=%q warn=%v wave=%v", ov.dev, ov.devWarn, ov.wave)
+	}
+
+	// Post-delivery backup alert stays for 6 s after view clears.
+	u.Show(session.View{})
+	u.Alert(session.MsgBackupUsed("Podium Condenser", "Boom Mic"))
+	if ov.label != session.MsgBackupUsed("Podium Condenser", "Boom Mic") || ov.dev != "" {
+		t.Fatalf("backup alert: label=%q dev=%q", ov.label, ov.dev)
+	}
+	if d := clk.expire(t); d != 6*time.Second || ov.label != "" {
+		t.Fatalf("backup alert lasted %v, then label=%q", d, ov.label)
 	}
 }

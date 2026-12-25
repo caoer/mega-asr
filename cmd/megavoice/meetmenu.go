@@ -550,10 +550,13 @@ func refineOf(r app.RefineConfig) refineSettings {
 
 // voiceTake is the dictation take recording now, if one does.
 type voiceTake struct {
-	ID        string // its id, which the menu's stop and cancel name
-	Recording bool
-	Elapsed   time.Duration
-	Stream    bool // an iPhone keyboard streams it: only the keyboard ends it
+	ID           string // its id, which the menu's stop and cancel name
+	Recording    bool
+	Elapsed      time.Duration
+	Stream       bool   // an iPhone keyboard streams it: only the keyboard ends it
+	Device       string // the recording take's main microphone
+	BackupDevice string // the recording take's live backup microphone
+	NoSignal     bool   // the main microphone is delivering digital silence
 }
 
 type voiceSettings struct {
@@ -668,8 +671,20 @@ func (v voiceState) rows() []row {
 	case v.Take.Recording && v.Take.Stream:
 		rs = append(rs, row{title: l10n.T("● iPhone 键盘录音中 ", "● iPhone keyboard recording ") + clock(v.Take.Elapsed), color: "red"})
 	case v.Take.Recording:
+		recTitle := l10n.T("● 录音中 ", "● Recording ") + clock(v.Take.Elapsed)
+		recColor := "red"
+		switch {
+		case v.Take.NoSignal && v.Take.BackupDevice != "":
+			recTitle += l10n.F(" · 备用 %s", " · backup %s", v.Take.BackupDevice)
+			recColor = "orange"
+		case v.Take.NoSignal && v.Take.Device != "":
+			recTitle += l10n.F(" · %s（无信号）", " · %s (no signal)", v.Take.Device)
+			recColor = "orange"
+		case v.Take.Device != "":
+			recTitle += " · " + v.Take.Device
+		}
 		rs = append(rs,
-			row{title: l10n.T("● 录音中 ", "● Recording ") + clock(v.Take.Elapsed), color: "red"},
+			row{title: recTitle, color: recColor},
 			row{title: l10n.T("停止并粘贴", "Stop and Paste"), enabled: true, act: &act{kind: actTake, arg: "stop", key: v.Take.ID}},
 			row{title: l10n.T("取消录音", "Cancel Recording"), enabled: true, act: &act{kind: actTake, arg: "cancel", key: v.Take.ID}},
 		)

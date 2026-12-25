@@ -584,7 +584,7 @@ The loop runs without megavoice and relies on five contracts with it. Each is a 
    (`why` cancelled/deliver_failed/asr_failed/interrupted/delivery_cut/empty), `deliver` (`n`, `via`
    auto/hotkey/page/cli, `caller`, `target`, `ok`, `err`, `chars`, `submit`, `source`, `text`), `received`
    (`n`, `received` whole/short/unknown, `why`), `recover`, `retranscribe` (`n`, `engine`, `model`, `raw`,
-   `text`, `latency_ms`, `err`, `audio`), `seen`, `dismiss` and `undismiss` (the later of the two decides).
+   `text`, `latency_ms`, `err`, `audio`, optional `source` `"live"` when kept from a cloud stream's live text rather than decoded from the WAV again), `seen`, `dismiss` and `undismiss` (the later of the two decides).
    A line that does not parse, such as one a crash cut, is skipped. A take under 0.3 s keeps its record and
    loses its WAV.
 2. **Replay** (I2): `megavoice [--config F] [--set k=v]... replay [-data DIR] [-out DIR] [-chunks DIR] WAV...`, each text

@@ -733,8 +733,21 @@ func TestKeptBackupFiles(t *testing.T) {
 	var tk Take
 	json.Unmarshal(request(listener(t, dir), http.MethodGet, "/takes/api/take/20200314-092653", nil).Body.Bytes(), &tk)
 	want := []string{filepath.Join(bdir, "20200314-092653.wav"), filepath.Join(bdir, "20200314-092653.input.json")}
-	if tk.Track != "main" || len(tk.Files) < 2 || !slices.Equal(tk.Files[len(tk.Files)-2:], want) {
-		t.Fatalf("track %q, files %v; want main, ending in %v", tk.Track, tk.Files, want)
+	if tk.Track != "main" || tk.BackupDevice != "Podium Condenser" || len(tk.Files) < 2 || !slices.Equal(tk.Files[len(tk.Files)-2:], want) {
+		t.Fatalf("track %q, backup_device %q, files %v; want main, Podium Condenser, ending in %v", tk.Track, tk.BackupDevice, tk.Files, want)
+	}
+}
+
+func TestBackupDeviceFromEvent(t *testing.T) {
+	dir := t.TempDir()
+	base := take(t, dir, "20200314-093600", "backup words", "backup words")
+	if err := store.Append(base, store.Event{Ev: "backup_on", AfterS: 0.5, Source: "Boom Mic"}); err != nil {
+		t.Fatal(err)
+	}
+	var tk Take
+	json.Unmarshal(request(listener(t, dir), http.MethodGet, "/takes/api/take/20200314-093600", nil).Body.Bytes(), &tk)
+	if tk.BackupDevice != "Boom Mic" {
+		t.Fatalf("backup_device = %q, want Boom Mic", tk.BackupDevice)
 	}
 }
 
@@ -771,5 +784,41 @@ func TestPrerefine(t *testing.T) {
 	pg, err = x.List(Query{Q: "码头", N: 50})
 	if err != nil || len(pg.Takes) != 1 || pg.Takes[0].Line != "明天去港口" {
 		t.Fatalf("partial take: %+v %v", pg.Takes, err)
+	}
+}
+
+// A retranscribe line carrying source "live" is a kept live draft, not a new
+// recognition: its Answer.Source and search match source stay "live", while a
+// regular retranscribe stays "retranscription".
+func TestRetranscribeKeptLiveSource(t *testing.T) {
+	dir := t.TempDir()
+	base := take(t, dir, "20200314-093010", "短文字", "短文字")
+	if err := store.Append(base, store.Event{Ev: "retranscribe", N: 1, Engine: "doubao", Source: "live", Raw: "实时保留的一整段话", Text: "实时保留的一整段话"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Append(base, store.Event{Ev: "retranscribe", N: 2, Engine: "funasr", Raw: "重新识别的新文字", Text: "重新识别的新文字"}); err != nil {
+		t.Fatal(err)
+	}
+	x := &Index{Dir: dir}
+	tk, ok := x.Take("20200314-093010")
+	if !ok {
+		t.Fatal("missing take")
+	}
+	if len(tk.Answers) != 2 {
+		t.Fatalf("answers: %+v", tk.Answers)
+	}
+	if tk.Answers[0].Source != "live" || tk.Answers[0].N != 1 || tk.Answers[0].Engine != "doubao" {
+		t.Errorf("answer[0] = %+v, want source live n 1 doubao", tk.Answers[0])
+	}
+	if tk.Answers[1].Source != "retranscription" || tk.Answers[1].N != 2 || tk.Answers[1].Engine != "funasr" {
+		t.Errorf("answer[1] = %+v, want source retranscription n 2 funasr", tk.Answers[1])
+	}
+	pg, err := x.List(Query{Q: "实时保留", N: 50})
+	if err != nil || len(pg.Takes) != 1 || pg.Takes[0].Match == nil || pg.Takes[0].Match.Source != "live 1" {
+		t.Fatalf("search live: %+v %v", pg.Takes, err)
+	}
+	pg, err = x.List(Query{Q: "新文字", N: 50})
+	if err != nil || len(pg.Takes) != 1 || pg.Takes[0].Match == nil || pg.Takes[0].Match.Source != "retranscription 2" {
+		t.Fatalf("search retranscription: %+v %v", pg.Takes, err)
 	}
 }

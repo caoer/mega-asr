@@ -120,6 +120,8 @@ func (u *overlayUI) renderLocked() {
 	switch {
 	case u.msg != "":
 		label = u.msg
+	case v.Quality != nil && v.NoSignal && v.BackupDevice != "":
+		label = session.MsgNoSignalBackup(v.Device, v.BackupDevice)
 	case v.Quality != nil && v.NoSignal:
 		label = session.MsgNoSignal()
 	case v.Quality != nil && v.Warming:
@@ -146,6 +148,30 @@ func (u *overlayUI) renderLocked() {
 		label = strings.ReplaceAll(label, l10n.T("Shift 粘贴", "Shift pastes"), l10n.T("录音键 粘贴", "the record key pastes"))
 		label += " · → " + v.Target
 	}
-	u.ov.Show(label, mac.Wave{Quality: v.Quality, Device: v.Device, Warming: v.Warming, Live: v.Live})
+	dev, devWarn := overlayDevice(v)
+	u.ov.Show(label, mac.Wave{Quality: v.Quality, Device: dev, DeviceWarn: devWarn, Warming: v.Warming, Live: v.Live})
 	u.ov.Stopwatch(v.Started, v.Estimate)
+}
+
+// overlayDevice formats the recording or transcribing microphone line on top
+// of the overlay and reports whether it should be highlighted in amber
+// (fallback from a disconnected pinned mic, no-signal, or backup track).
+func overlayDevice(v session.View) (string, bool) {
+	switch {
+	case v.NoSignal && v.BackupDevice != "":
+		return l10n.F("备用：%s（主麦无信号）", "Backup: %s (main silent)", v.BackupDevice), true
+	case v.NoSignal && v.Device != "":
+		return l10n.F("麦克风：%s（无信号）", "Mic: %s (no signal)", v.Device), true
+	case v.FromBackup && v.Device != "":
+		return l10n.F("备用：%s", "Backup: %s", v.Device), true
+	case v.DeviceNote != "" && v.Device != "":
+		if pin, _, ok := strings.Cut(v.DeviceNote, " not connected — using "); ok && pin != "" {
+			return l10n.F("麦克风：%s（%s 未连接）", "Mic: %s (%s not connected)", v.Device, pin), true
+		}
+		return l10n.F("麦克风：%s（%s）", "Mic: %s (%s)", v.Device, v.DeviceNote), true
+	case v.Device != "":
+		return l10n.T("麦克风：", "Mic: ") + v.Device, false
+	default:
+		return "", false
+	}
 }

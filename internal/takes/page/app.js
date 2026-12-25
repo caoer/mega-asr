@@ -699,6 +699,7 @@
     var src = m.source;
     var tag = null;
     if (src === "raw") tag = h("span", { class: "src" }, tr("原始", "Raw"));
+    else if (/^live \d+$/.test(src)) tag = h("span", { class: "src" }, tr("保留的实时识别", "Kept live text"));
     else if (/^retranscription \d+$/.test(src)) tag = h("span", { class: "src" }, tr("重新识别 #", "Re-transcription #") + src.split(" ")[1]);
     else if (/^deliver \d+$/.test(src)) tag = h("span", { class: "src" }, tr("重发 #", "Resend #") + src.split(" ")[1]);
     else if (src !== "delivered") tag = h("span", { class: "src mono" }, src);
@@ -968,7 +969,7 @@
         tg.short ? h("span", null, tr("原目标 ", "Target "), h("b", { title: tg.full }, tg.short)) : null,
         t.device ? h("span", null, tr("设备 ", "Device "), h("b", null, t.device)) : null,
         eng ? h("span", null, tr("引擎 ", "Engine "), h("b", { class: "mono" }, eng)) : null,
-        t.track === "backup" ? h("span", null, tr("声音 ", "Audio "), h("b", null, tr("备用输入", "backup input")), tr("（主输入没有声音，播放的是备用输入）", " (the main input was silent; this plays the backup)")) : null,
+        t.track === "backup" ? h("span", null, tr("声音 ", "Audio "), h("b", null, t.backup_device ? tr("备用输入 · ", "backup input · ") + t.backup_device : tr("备用输入", "backup input")), tr("（主输入没有声音，播放的是备用输入）", " (the main input was silent; this plays the backup)")) : null,
       ),
     );
   }
@@ -1130,7 +1131,8 @@
       out.push({ id: "c:" + a.engine, name: a.engine, text: a.text, err: a.err, src: a.engine, mark: !a.err && a.text ? a.engine : "", primary: !!a.primary, lat: a.latency_ms, cloud: isCloud(a.engine), by: by });
     });
     t.answers.forEach(function (a) {
-      if (a.source === "retranscription") out.push({ id: "r" + a.n, label: tr("重新识别 #", "Re-transcription #") + a.n, name: a.engine, text: a.text, err: a.err, src: "retranscription " + a.n, lat: a.latency_ms, cloud: isCloud(a.engine), retr: true });
+      if (a.source === "live") out.push({ id: "r" + a.n, label: tr("保留的实时识别", "Kept live text"), name: a.engine, text: a.text, err: a.err, src: "retranscription " + a.n, lat: a.latency_ms, cloud: isCloud(a.engine), retr: true });
+      else if (a.source === "retranscription") out.push({ id: "r" + a.n, label: tr("重新识别 #", "Re-transcription #") + a.n, name: a.engine, text: a.text, err: a.err, src: "retranscription " + a.n, lat: a.latency_ms, cloud: isCloud(a.engine), retr: true });
     });
     if (t.raw && m && m.src !== "raw") out.push({ id: "raw", label: tr("原始", "Raw"), text: t.raw, src: "raw", aside: true });
     return out;
@@ -2628,7 +2630,7 @@
       case "no_signal":
         return tr("没信号", "No signal");
       case "backup_on":
-        return tr("打开备用输入", "Backup input on");
+        return tr("打开备用输入", "Backup input on") + (e.source ? " · " + e.source : "");
       case "stop":
         return STOP[e.kind] || tr("结束", "Stopped");
       case "send_on":
@@ -2647,6 +2649,7 @@
       case "refine":
         return [e.via === "page" ? tr("从历史页再转译 #" + e.n + " · ", "Model step again from Recordings #" + e.n + " · ") : tr("转译 · ", "Model step · "), modeName(e.mode), e.why ? [tr(" · 未成：", " · failed: "), STEP_WHY[e.why] || e.why] : e.latency_ms ? " · " + (e.latency_ms / 1000).toFixed(1) + tr(" 秒", " s") : ""];
       case "retranscribe":
+        if (e.source === "live") return tr("保留的实时识别", "Kept live text") + " · " + e.engine + " · " + tr(Array.from(e.text || "").length + " 字", charsN(Array.from(e.text || "").length));
         return tr("重新识别 #", "Re-transcription #") + e.n + " · " + e.engine + (e.err ? tr(" · 失败：", " · failed: ") + e.err : " · " + tr(Array.from(e.text || "").length + " 字", charsN(Array.from(e.text || "").length)));
       case "seen":
         return tr("在历史页打开过", "Opened in Recordings");

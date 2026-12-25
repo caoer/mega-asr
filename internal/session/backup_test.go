@@ -731,3 +731,103 @@ func TestKeepBackup(t *testing.T) {
 		})
 	}
 }
+
+type describedSource struct {
+	audio.Source
+	in audio.TakeInput
+}
+
+func (d describedSource) Input() audio.TakeInput { return d.in }
+
+// When the main mic delivers digital silence and a backup mic is recording,
+// the overlay view names both the main and backup devices while recording,
+// switches to the backup device while transcribing, records the backup device
+// on backup_on, and alerts after delivery that the backup mic was used.
+func TestBackupVisibilityAndAlert(t *testing.T) {
+	rx := audio.TakeInput{Source: "local", Name: "Podium Condenser", UID: "podium-uid", Transport: "usb"}
+	sd := audio.TakeInput{Source: "local", Name: "Boom Mic", UID: "boom-uid", Transport: "usb"}
+	main := newLive()
+	bk := newLive()
+	r, base := backupRig(t, &fakeSource{}, func() audio.Source {
+		return describedSource{bk, sd}
+	})
+	r.c.NewSource = func() audio.Source { return describedSource{main, rx} }
+
+	r.c.Toggle()
+	// Feed backup first so backup_on arrives before no_signal.
+	bk.ch <- speech(audio.Rate, 2000)
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+		if _, b, _ := r.c.RecordingDevice(); b == sd.Name {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("backup device never appeared in RecordingDevice")
+		}
+	}
+	// Feed digital silence past DeadAfter on main.
+	main.ch <- make([]int16, audio.Rate*3)
+	bk.ch <- speech(audio.Rate*2, 2000)
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+		dev, b, ns := r.c.RecordingDevice()
+		if dev == rx.Name && b == sd.Name && ns {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("RecordingDevice = (%q, %q, %v), want (%q, %q, true)", dev, b, ns, rx.Name, sd.Name)
+		}
+	}
+	r.c.Toggle()
+	r.wait(t)
+
+	if on := line(base, "backup_on"); on.Source != sd.Name {
+		t.Fatalf("backup_on.Source = %q, want %q", on.Source, sd.Name)
+	}
+	r.ui.mu.Lock()
+	views := slices.Clone(r.ui.views)
+	r.ui.mu.Unlock()
+	sawNoSigBackup := false
+	sawFromBackup := false
+	for _, v := range views {
+		if v.Quality != nil && v.NoSignal && v.Device == rx.Name && v.BackupDevice == sd.Name {
+			sawNoSigBackup = true
+		}
+		if v.Quality == nil && v.FromBackup && v.Device == sd.Name {
+			sawFromBackup = true
+		}
+	}
+	if !sawNoSigBackup {
+		t.Fatalf("never saw recording view with NoSignal and BackupDevice=%q", sd.Name)
+	}
+	if !sawFromBackup {
+		t.Fatalf("never saw transcribing view with FromBackup and Device=%q", sd.Name)
+	}
+	wantAlert := "alert:" + MsgBackupUsed(rx.Name, sd.Name)
+	if !strings.Contains(r.ui.String(), wantAlert) {
+		t.Fatalf("ui = %s; want %q", r.ui.String(), wantAlert)
+	}
+}
+
+// A fallback input's DeviceNote stays on the view through recording and
+// transcribing so the overlay keeps naming the disconnected pinned device.
+func TestFallbackDeviceNoteStaysOnView(t *testing.T) {
+	note := "Podium Condenser not connected — using Built-in Microphone"
+	in := audio.TakeInput{Source: "local", Name: "Built-in Microphone", UID: "BuiltInMicrophoneDevice", Transport: "bltn", Note: note}
+	r := newRig(t, &fakeSource{n: audio.Rate}, "hello")
+	r.c.NewSource = func() audio.Source { return described{r.src.clone(), in} }
+	r.take(t)
+	r.ui.mu.Lock()
+	views := slices.Clone(r.ui.views)
+	r.ui.mu.Unlock()
+	sawRec, sawTrans := false, false
+	for _, v := range views {
+		if v.Quality != nil && v.Device == in.Name && v.DeviceNote == note {
+			sawRec = true
+		}
+		if v.Quality == nil && !v.Started.IsZero() && v.Device == in.Name && v.DeviceNote == note {
+			sawTrans = true
+		}
+	}
+	if !sawRec || !sawTrans {
+		t.Fatalf("sawRec=%v sawTrans=%v; want both true", sawRec, sawTrans)
+	}
+}

@@ -24,8 +24,9 @@ const atLayout = "2006-01-02T15:04:05.000Z07:00"
 // ev names and JSON field names are contract I1, read by mega-asr-loop:
 //
 //	start         trigger tap/ctl/replay/keyboard/keyboard-bg, automatic (phone: true on start-on-open, false on tap), tap_at, target, engine, model, build, prev
-//	mic_live, no_signal, backup_on
+//	mic_live, no_signal
 //	              after_s
+//	backup_on     after_s, source (optional: the backup input's device name)
 //	doubao_filter after_s (absent at 0), source: from there Doubao heard the
 //	              take through this noise filter (SteadyNoiseFilter.name), or,
 //	              at off, as recorded again (phone). The filter ran on the
@@ -80,7 +81,7 @@ const atLayout = "2006-01-02T15:04:05.000Z07:00"
 //	label         kind raw/refined/custom (the label's picked), source
 //	              click/typed/cleared, text (its ref), note: the take was
 //	              labelled; the row itself is in labels.jsonl (phone)
-//	retranscribe  n, engine, model, raw, text, latency_ms, err, audio main/backup
+//	retranscribe  n, engine, model, raw, text, latency_ms, err, audio main/backup, optional source ("live")
 //	seen          the take was opened on the page
 //	dismiss       the user dismissed the undelivered take: it no longer counts
 //	              as undelivered

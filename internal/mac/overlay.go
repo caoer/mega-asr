@@ -32,12 +32,12 @@ func init() {
 }
 
 const (
-	ovW, ovH   = 360.0, 96.0
+	ovW, ovH   = 440.0, 100.0
 	ovBars     = 100
 	ovFloorDB  = -60.0 // bottom of the waveform
 	ovFPS      = 30
 	labelH     = 18.0
-	devH       = 16.0 // the input's name above the waveform
+	devH       = 18.0 // the input's name above the waveform
 	subH       = 16.0 // the stopwatch line above that
 	liveH      = 20.0 // the live text line, between the panel and the stopwatch line
 	waveY      = labelH + 8
@@ -71,16 +71,18 @@ type Overlay struct {
 	// main thread only
 	panel, text, sub, dev, warm, live objc.ID
 	bars                              [nColours]objc.ID
-	curMain, curSub, curDev, curLive  string
-	curWarm                           bool
+	devColor, devWarnColor            uintptr
+	curMain, curSub, curDev, curLive                  string
+	curWarm, curDevWarn, curBarsHide, curMainCenter   bool
 }
 
 // Wave is a recording take as the overlay shows it; the zero Wave shows
 // no waveform.
 type Wave struct {
-	Quality func() []audio.Quality // the waveform; nil: none
-	Device  string                 // the input's name; "" leaves the line empty
-	Warming bool                   // the input delivers nothing yet: say so instead of the waveform
+	Quality    func() []audio.Quality // the waveform; nil: none
+	Device     string                 // the input's name; "" leaves the line empty
+	DeviceWarn bool                   // highlight the device line in amber (fallback, no-signal, or backup)
+	Warming    bool                   // the input delivers nothing yet: say so instead of the waveform
 	// Live is the text recognised so far, shown on a line of its own above
 	// the panel, its newest end when it is too long; nil or "": no line.
 	Live func() string
@@ -141,8 +143,10 @@ func (o *Overlay) build() {
 	}
 
 	white := [3]float64{1, 1, 1}
+	o.devColor = cgColorCreateSRGB(1, 1, 1, 0.90)
+	o.devWarnColor = cgColorCreateSRGB(amber[0], amber[1], amber[2], 1.0)
 	o.text = textLayer(root, CGRect{8, 4, ovW - 16, labelH}, 12, white, 0.92, scale)
-	o.dev = textLayer(root, CGRect{8, ovH - devH - 6, ovW - 16, devH}, 11, white, 0.6, scale)
+	o.dev = textLayer(root, CGRect{8, ovH - devH - 6, ovW - 16, devH}, 12, white, 0.90, scale)
 	o.sub = textLayer(root, CGRect{8, ovH - 2, ovW - 16, subH}, 11, white, 0.75, scale)
 	o.warm = textLayer(root, CGRect{12, waveY + (waveH-20)/2, ovW - 24, 20}, 15, amber, 1, scale)
 	o.live = textLayer(root, CGRect{8, ovH - 2, ovW - 16, liveH}, 13, white, 0.95, scale)
@@ -298,6 +302,7 @@ type frame struct {
 	q         []audio.Quality
 	main, sub string
 	dev       string
+	devWarn   bool
 	warm      bool
 	live      string
 	pulse     float64 // the warming text's opacity
@@ -309,7 +314,7 @@ func (f *frame) next(v view) {
 	if v.wave.Quality != nil {
 		f.q = v.wave.Quality()
 	}
-	f.dev, f.warm = v.wave.Device, v.wave.Warming
+	f.dev, f.devWarn, f.warm = v.wave.Device, v.wave.DeviceWarn, v.wave.Warming
 	f.live = ""
 	if v.wave.Live != nil {
 		f.live = v.wave.Live()
@@ -358,6 +363,17 @@ func (o *Overlay) render(f frame, wave bool) {
 		setText(o.dev, f.dev)
 		o.curDev = f.dev
 	}
+	if f.devWarn != o.curDevWarn {
+		col := o.devColor
+		if f.devWarn {
+			col = o.devWarnColor
+		}
+		send(class("CATransaction"), "begin")
+		send(class("CATransaction"), "setDisableActions:", true)
+		send(o.dev, "setForegroundColor:", col)
+		send(class("CATransaction"), "commit")
+		o.curDevWarn = f.devWarn
+	}
 	resize := false
 	if f.live != o.curLive {
 		resize = (f.live == "") != (o.curLive == "")
@@ -376,10 +392,23 @@ func (o *Overlay) render(f frame, wave bool) {
 	send(class("CATransaction"), "setDisableActions:", true)
 	if f.warm != o.curWarm {
 		send(o.warm, "setHidden:", !f.warm)
-		for _, b := range o.bars {
-			send(b, "setHidden:", f.warm)
-		}
 		o.curWarm = f.warm
+	}
+	hideBars := f.warm || !wave
+	if hideBars != o.curBarsHide {
+		for _, b := range o.bars {
+			send(b, "setHidden:", hideBars)
+		}
+		o.curBarsHide = hideBars
+	}
+	centerMain := !wave && f.dev == ""
+	if centerMain != o.curMainCenter {
+		y := 4.0
+		if centerMain {
+			y = (ovH - labelH) / 2
+		}
+		send(o.text, "setFrame:", CGRect{8, y, ovW - 16, labelH})
+		o.curMainCenter = centerMain
 	}
 	if f.warm {
 		send(o.warm, "setOpacity:", float32(f.pulse))

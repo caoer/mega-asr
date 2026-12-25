@@ -780,6 +780,19 @@ func TestMenuOffersNoEndOfAStreamTake(t *testing.T) {
 	}
 }
 
+func TestMenuShowsRecordingAndBackupDevice(t *testing.T) {
+	settled := voiceSettings{TapKey: "right_shift", WholeMax: time.Minute, Engine: "funasr"}
+	v := voiceState{Running: settled, File: settled, Take: voiceTake{ID: "20200101-120000", Recording: true, Elapsed: 5 * time.Second, Device: "Podium Condenser"}}
+	if rs := v.rows(); len(rs) < 2 || rs[1].title != "● 录音中 0:05 · Podium Condenser" || rs[1].color != "red" {
+		t.Fatalf("recording row = %+v", rs[1])
+	}
+	v.Take.NoSignal = true
+	v.Take.BackupDevice = "Boom Mic"
+	if rs := v.rows(); len(rs) < 2 || rs[1].title != "● 录音中 0:05 · 备用 Boom Mic" || rs[1].color != "orange" {
+		t.Fatalf("backup row = %+v", rs[1])
+	}
+}
+
 type interruptedEnder struct {
 	*fakeEnder
 	marked chan struct{}

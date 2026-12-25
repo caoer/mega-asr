@@ -28,7 +28,8 @@ type backup struct {
 	stopped bool         // told to stop with the take
 
 	// written before done is closed
-	keep    bool // Controller.KeepBackup said so as the take started
+	keep    bool   // Controller.KeepBackup said so as the take started
+	device  string // the backup input's display name, when Described
 	samples int
 	first   time.Time // when its first block arrived
 	err     error     // final source/WAV result, read after done closes
@@ -111,7 +112,8 @@ func (c *Controller) startBackup(r *take, src audio.Source) *backup {
 		from := ""
 		if d, ok := bs.(audio.Described); ok {
 			in := d.Input()
-			from = " from " + in.DeviceName()
+			b.device = in.DeviceName()
+			from = " from " + b.device
 			if b.keep {
 				if err := (store.Store{Dir: dir}).SaveInput(file.Base(), in); err != nil {
 					log.Printf("session: %s: backup input record: %v", name, err)
@@ -123,7 +125,13 @@ func (c *Controller) startBackup(r *take, src audio.Source) *backup {
 			if b.samples == 0 && len(s) > 0 {
 				b.first = time.Now()
 				log.Printf("session: %s: backup track%s", name, from)
-				c.note(r, store.Event{Ev: "backup_on", AfterS: seconds(time.Since(r.tapAt))})
+				c.note(r, store.Event{Ev: "backup_on", AfterS: seconds(time.Since(r.tapAt)), Source: b.device})
+				if b.device != "" {
+					c.mu.Lock()
+					r.backupDevice = b.device
+					c.updateLocked()
+					c.mu.Unlock()
+				}
 			}
 			if werr = file.Write(s); werr != nil {
 				break
@@ -137,6 +145,14 @@ func (c *Controller) startBackup(r *take, src audio.Source) *backup {
 		b.mu.Lock()
 		ended := !b.stopped
 		b.mu.Unlock()
+		if ended || (werr != nil && !r.interrupted.Load()) {
+			c.mu.Lock()
+			if c.rec == r {
+				r.backupDevice = ""
+				c.updateLocked()
+			}
+			c.mu.Unlock()
+		}
 		switch {
 		case werr != nil && r.interrupted.Load(): // Interrupt closed the WAV and wrote the take's last lines
 		case werr != nil:
@@ -242,7 +258,13 @@ func (c *Controller) takeBackup(r *take, total int, dead []span) bool {
 		return false
 	}
 	log.Printf("session: %s: main track dead in %d spans; decoding %.2f s of the backup track %s in their place", name, len(dead), float64(used)/audio.Rate, b.path)
+	c.mu.Lock()
 	r.fromBackup = true
+	if b.device != "" {
+		r.backupDevice = b.device
+	}
+	c.updateLocked()
+	c.mu.Unlock()
 	r.backupComplete = complete && b.err == nil
 	if len(r.chunks) > 0 { // queued while it streamed; their files go with them
 		old, dir := r.chunks, r.dir
