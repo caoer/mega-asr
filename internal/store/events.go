@@ -26,6 +26,12 @@ const atLayout = "2006-01-02T15:04:05.000Z07:00"
 //	start         trigger tap/ctl/replay, tap_at, target, engine, model, build, prev
 //	mic_live, no_signal, backup_on
 //	              after_s
+//	doubao_filter after_s (absent at 0), source: from there Doubao heard the
+//	              take through this noise filter (SteadyNoiseFilter.name), or,
+//	              at off, as recorded again (phone). The filter ran on the
+//	              samples up to off alone and was flushed there. The WAV is
+//	              always as recorded, and a text line whose engine is not
+//	              doubao was recognised from it, unfiltered
 //	backup_off    after_s, why: the take has no backup track, or lost it
 //	stop          kind tap/enter/cancel/auto/stream_end/write_error/shutdown, why,
 //	              via menu/ctl (absent: a key or the take's own end), dur_s,
