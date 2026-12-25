@@ -13,9 +13,13 @@ import (
 )
 
 // TextSink returns a phone's own transcript to the session that supplied it.
-// Success means the writer sent the message; there is no phone adoption ACK.
+// failed is how many of its chunks the Mac could not recognise: a text with a
+// hole, which the phone neither takes as whole nor sends. samples is how many
+// 16 kHz samples the Mac heard for this take: the phone counts the text as
+// whole only when samples equals what it sent. Success means the writer sent
+// the message; there is no phone adoption ACK.
 type TextSink interface {
-	DeliverText(take, text string) error
+	DeliverText(take, text string, failed, samples int) error
 }
 
 // StreamTakes is additive to Takes: hosts without it refuse phone streams.
@@ -39,13 +43,21 @@ const MaxTextMessage = wire.MaxRecord - 1 - 16
 
 // textMsg is a stream take's text, sent only to the session that streamed it.
 type textMsg struct {
-	Type string `json:"type"` // text
-	Take string `json:"take"`
-	Text string `json:"text"`
+	Type    string `json:"type"` // text
+	Take    string `json:"take"`
+	Text    string `json:"text"`
+	Failed  int    `json:"failed_chunks,omitempty"` // chunks the Mac did not recognise
+	Samples int    `json:"samples,omitempty"`       // 16 kHz samples the Mac heard for this take
 }
 
-func (c *conn) DeliverText(take, text string) error {
-	b := encode(textMsg{"text", take, text})
+func (c *conn) DeliverText(take, text string, failed, samples int) error {
+	if failed < 0 {
+		failed = 1 // not a count of chunks: the phone reads it as a hole, never as whole
+	}
+	if samples < 0 {
+		samples = 0
+	}
+	b := encode(textMsg{"text", take, text, failed, samples})
 	if len(b) > MaxTextMessage {
 		return errors.New("phone text exceeds one relay record")
 	}

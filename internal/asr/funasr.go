@@ -101,10 +101,30 @@ func (f FunASR) Transcribe(ctx context.Context, wav string, whole bool) (string,
 		}
 		return "", fmt.Errorf("llama-funasr-cli: %w: %s", err, lastLine(stderr.String()))
 	}
-	if recheck(ctx) && strings.Contains(stderr.String(), cutMark) {
+	cut, loopCut := stderrCut(stderr.String())
+	if recheck(ctx) && (cut || loopCut) {
 		return "", ErrRecheckCut
 	}
+	if loopCut {
+		return Clean(string(out)), ErrCut
+	}
 	return Clean(string(out)), nil
+}
+
+func stderrCut(s string) (cut, loopCut bool) {
+	var loops, hwLoopDrops int
+	for _, line := range strings.Split(s, "\n") {
+		switch {
+		case strings.HasPrefix(line, hwLoopDrop):
+			cut = true
+			hwLoopDrops++
+		case strings.HasPrefix(line, cutMark):
+			cut = true
+		case strings.HasPrefix(line, loopMark):
+			loops++
+		}
+	}
+	return cut, loops > hwLoopDrops
 }
 
 // Clean turns the CLI's stdout into one line: VAD segments are joined, the

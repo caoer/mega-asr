@@ -133,8 +133,16 @@
 // and control socket leave it recording; its quit and restart stop it.
 // The last flag also closes the source. A 300 ms pre-roll spans three records.
 //
-// The completed text is {"type":"text","take":"<Mac take>","text":"..."},
-// sent only to the session that supplied the audio. No text is pasted on
+// The completed text is {"type":"text","take":"<Mac take>","text":"...","samples":M},
+// sent only to the session that supplied the audio. "samples": M counts the
+// 16 kHz samples the Mac heard for this take; "failed_chunks": N, sent only
+// when N > 0 and absent from an older Mac, counts the chunks the Mac could not
+// recognise (including a WAV write/close error). The phone counts the text as
+// whole only when failed_chunks is absent/0 and M equals the samples it sent
+// after the last record; otherwise (failed_chunks > 0, malformed failed_chunks,
+// early answer before the last record, M != sentSamples, or an older Mac
+// omitting "samples"), the phone puts the text in marked as incomplete, with
+// no Return. No text is pasted on
 // the Mac. Its take final still broadcasts to every phone. Session delivery
 // failure leaves the Mac take undelivered; the phone keeps its own audio.
 // A source error also leaves it undelivered with that error as why. A session

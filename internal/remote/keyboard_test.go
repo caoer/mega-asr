@@ -14,8 +14,9 @@ import (
 
 type streamHost struct {
 	*fakeTakes
-	got chan []int16
-	s   *Server
+	got    chan []int16
+	s      *Server
+	failed int // chunks of its text the fixture says it could not recognise
 }
 
 func (f *streamHost) StartStream(src audio.Source, sink TextSink, via string) (string, error) {
@@ -36,7 +37,7 @@ func (f *streamHost) StartStream(src audio.Source, sink TextSink, via string) (s
 		final, why := "pasted", ""
 		if err := src.Err(); err != nil {
 			final, why = "undelivered", err.Error()
-		} else if err := sink.DeliverText(id, "fixture text"); err != nil {
+		} else if err := sink.DeliverText(id, "fixture text", f.failed, len(samples)); err != nil {
 			final, why = "undelivered", err.Error()
 		}
 		f.s.Done(id, final, why)
@@ -101,7 +102,7 @@ func TestDirectStreamRecordsAndSessionIsolation(t *testing.T) {
 	if r["ok"] != true || r["take"] != "take1" {
 		t.Fatal(r)
 	}
-	if m := recv(t, one, "text"); m["take"] != "take1" || m["text"] != "fixture text" {
+	if m := recv(t, one, "text"); m["take"] != "take1" || m["text"] != "fixture text" || m["failed_chunks"] != nil || m["samples"] != float64(1601) {
 		t.Fatal(m)
 	}
 	if m := recv(t, two, "take"); m["take"] != "take1" || m["final"] != "pasted" {
@@ -219,11 +220,30 @@ func TestStreamStartValidationAndStopBinding(t *testing.T) {
 
 func TestPhoneTextGoneAndOversize(t *testing.T) {
 	c := newConn(&wsSession{}, false)
-	if err := c.DeliverText("take1", strings.Repeat("字", MaxTextMessage)); err == nil {
+	if err := c.DeliverText("take1", strings.Repeat("字", MaxTextMessage), 0, 1600); err == nil {
 		t.Fatal("oversize text accepted")
 	}
 	close(c.done)
-	if err := c.DeliverText("take1", "hello"); !errors.Is(err, errGone) {
+	if err := c.DeliverText("take1", "hello", 0, 1600); !errors.Is(err, errGone) {
 		t.Fatalf("gone: %v", err)
+	}
+}
+
+// A text with a hole reaches the phone that streamed it with its count; a count that is
+// not one of chunks goes as a hole. Every text carries the samples the Mac heard.
+func TestStreamTextCarriesItsFailedChunks(t *testing.T) {
+	for _, tc := range []struct{ failed, wire int }{{2, 2}, {-1, 1}} {
+		f := &streamHost{fakeTakes: &fakeTakes{}, got: make(chan []int16, 1), failed: tc.failed}
+		s := upWith(t, f)
+		f.s = s
+		one := pairStreamPhone(t, s, "one")
+		send(t, one, streamStart("s1"))
+		writeStream(t, one, StreamRecord{Stream: 0x0123456789abcdef, Last: true, Samples: []int16{1}})
+		if r := recv(t, one, "reply"); r["ok"] != true {
+			t.Fatal(r)
+		}
+		if m := recv(t, one, "text"); m["text"] != "fixture text" || m["failed_chunks"] != float64(tc.wire) || m["samples"] != float64(1) {
+			t.Fatalf("failed %d: %v", tc.failed, m)
+		}
 	}
 }

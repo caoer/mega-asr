@@ -95,11 +95,13 @@ func (r *Resident) Transcribe(ctx context.Context, wav string, whole bool) (stri
 			}
 			r.p = p
 		}
-		text, cut, err := r.p.request(ctx, req, deadline)
+		text, cut, loopCut, err := r.p.request(ctx, req, deadline)
 		var failed cliFailure
 		switch {
-		case err == nil && cut && recheck(ctx):
+		case err == nil && (cut || loopCut) && recheck(ctx):
 			return "", ErrRecheckCut
+		case err == nil && loopCut:
+			return Clean(text), ErrCut
 		case err == nil:
 			return Clean(text), nil
 		case errors.As(err, &failed): // the CLI could not read or segment this file; the process is fine
@@ -227,44 +229,52 @@ func (e cliFailure) Error() string { return "llama-funasr-cli: " + e.reason }
 // stderr — the two streams arrive in either order. A [stage] line between
 // them marks a transcribed file; without one the reply is a failure. cut
 // reports a hot-word pass the CLI dropped for not ending at EOG (cutMark).
-func (p *serveProc) request(ctx context.Context, req string, deadline time.Duration) (reply string, cut bool, err error) {
+// loopCut reports a kept pass cut by the loop guard (more loopMark lines than
+// discarded hot-word loop drops).
+func (p *serveProc) request(ctx context.Context, req string, deadline time.Duration) (reply string, cut, loopCut bool, err error) {
 	if _, err := io.WriteString(p.in, req); err != nil {
-		return "", false, fmt.Errorf("asr: resident: write: %w", err)
+		return "", false, false, fmt.Errorf("asr: resident: write: %w", err)
 	}
 	timer := time.NewTimer(deadline)
 	defer timer.Stop()
 	var last string
 	var replied, done, stage bool
+	var loops, hwLoopDrops int
 	for !replied || !done {
 		select {
 		case l, ok := <-p.out:
 			if !ok {
-				return "", false, fmt.Errorf("asr: resident: process exited mid-request: %s", last)
+				return "", false, false, fmt.Errorf("asr: resident: process exited mid-request: %s", last)
 			}
 			reply, replied = l, true
 		case l, ok := <-p.errs:
 			switch {
 			case !ok:
-				return "", false, fmt.Errorf("asr: resident: process exited mid-request: %s", last)
+				return "", false, false, fmt.Errorf("asr: resident: process exited mid-request: %s", last)
 			case strings.HasPrefix(l, "[stage]"):
 				stage = true
 			case strings.HasPrefix(l, "[done]"):
 				done = true
+			case strings.HasPrefix(l, hwLoopDrop):
+				cut = true
+				hwLoopDrops++
 			case strings.HasPrefix(l, cutMark):
 				cut = true
+			case strings.HasPrefix(l, loopMark):
+				loops++
 			case strings.TrimSpace(l) != "" && !strings.HasPrefix(l, "["):
 				last = l
 			}
 		case <-timer.C:
-			return "", false, fmt.Errorf("asr: resident: no reply within %v", deadline)
+			return "", false, false, fmt.Errorf("asr: resident: no reply within %v", deadline)
 		case <-ctx.Done():
-			return "", false, ctx.Err()
+			return "", false, false, ctx.Err()
 		}
 	}
 	if !stage {
-		return "", false, cliFailure{last}
+		return "", false, false, cliFailure{last}
 	}
-	return reply, cut, nil
+	return reply, cut, loops > hwLoopDrops, nil
 }
 
 // kill ends the process group and reaps it; the pumps exit on EOF or done.

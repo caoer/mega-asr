@@ -247,3 +247,27 @@ func TestFakeRoomNotInTheBinary(t *testing.T) {
 		t.Fatal("go list does not show the relay client: the check checks nothing")
 	}
 }
+
+type holeProbe struct {
+	take, text      string
+	failed, samples int
+}
+
+func (p *holeProbe) DeliverText(take, text string, failed, samples int) error {
+	p.take, p.text, p.failed, p.samples = take, text, failed, samples
+	return nil
+}
+
+// A phone take's text reaches the phone's connection with its failed count and heard samples.
+func TestPhoneSinkPassesItsFailedChunks(t *testing.T) {
+	out := &holeProbe{}
+	ready := make(chan struct{})
+	close(ready)
+	sink := &phoneSink{out: out, ready: ready, take: "take1"}
+	if err := sink.DeliverStream(phoneTarget{}, "前半句", 2, 48000); err != nil || *out != (holeProbe{"take1", "前半句", 2, 48000}) {
+		t.Fatalf("%+v %v", *out, err)
+	}
+	if err := sink.DeliverStream(phoneTarget{}, "整句", 0, 32000); err != nil || *out != (holeProbe{"take1", "整句", 0, 32000}) {
+		t.Fatalf("%+v %v", *out, err)
+	}
+}

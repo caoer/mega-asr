@@ -1,6 +1,7 @@
 package remote
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -26,12 +27,16 @@ const (
 	SyncChunkMax         = 12 * 1024
 	SyncMaxRecord        = SyncHeader + SyncChunkMax
 	SyncMaxFileSize      = 1 << 30 // 9 hours of 16 kHz mono WAV; the app can record without a limit.
+	// A phone that starts every transfer at 0 is refused a larger file, and goes on to its
+	// other takes: over the relay it would hold them up without ever finishing it.
+	syncMaxWithoutResume = 64 << 20
 )
 
 var (
 	syncTakeID = regexp.MustCompile(`^\d{8}-\d{6}(-\d+)?$`)
 	syncExts   = []string{".events.jsonl", ".input.json", ".raw.txt", ".wav", ".txt"}
 	emptySHA   = hex.EncodeToString(sha256.New().Sum(nil))
+	syncWrite  = func(f *os.File, b []byte) (int, error) { return f.Write(b) }
 )
 
 // SyncChunk is one binary file-transfer record, plaintext including kind.
@@ -280,6 +285,95 @@ func commitAtomic(tmp, dst string, mtime time.Time) error {
 	return nil
 }
 
+// mergeLabels preserves existing rows in dst when a reinstalled or restored
+// phone sends a shorter or diverged labels.jsonl. Existing rows stay in order
+// and unseen incoming lines are appended; when dst does not exist or incoming
+// already starts with existing (normal append), tmp is committed directly.
+func mergeLabels(dst, tmp string, mtime time.Time) error {
+	st, err := os.Stat(dst)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return commitAtomic(tmp, dst, mtime)
+		}
+		return err
+	}
+	if !st.Mode().IsRegular() || st.Size() == 0 {
+		return commitAtomic(tmp, dst, mtime)
+	}
+	existing, err := os.ReadFile(dst)
+	if err != nil {
+		return err
+	}
+	incoming, err := os.ReadFile(tmp)
+	if err != nil {
+		return err
+	}
+	if bytes.HasPrefix(incoming, existing) {
+		return commitAtomic(tmp, dst, mtime)
+	}
+
+	var buf bytes.Buffer
+	seen := make(map[string]struct{})
+	addLines := func(b []byte) {
+		for _, raw := range bytes.Split(b, []byte{'\n'}) {
+			line := string(bytes.TrimRight(raw, "\r"))
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			if _, ok := seen[line]; ok {
+				continue
+			}
+			seen[line] = struct{}{}
+			buf.WriteString(line)
+			buf.WriteByte('\n')
+		}
+	}
+	addLines(existing)
+	addLines(incoming)
+
+	mergedMtime := mtime
+	if mergedMtime.IsZero() || mergedMtime.Before(st.ModTime()) {
+		mergedMtime = st.ModTime()
+	}
+	f, err := os.CreateTemp(filepath.Dir(dst), ".sync-merge-*.tmp")
+	if err != nil {
+		return err
+	}
+	mergedTmp := f.Name()
+	if _, err := f.Write(buf.Bytes()); err != nil {
+		_ = f.Close()
+		_ = os.Remove(mergedTmp)
+		return err
+	}
+	if err := errors.Join(f.Sync(), f.Close()); err != nil {
+		_ = os.Remove(mergedTmp)
+		return err
+	}
+	if err := commitAtomic(mergedTmp, dst, mergedMtime); err != nil {
+		_ = os.Remove(mergedTmp)
+		return err
+	}
+	_ = os.Remove(tmp)
+	return nil
+}
+
+// stalePut reports why dst in place should not be overwritten by a put of size
+// and mtime: an empty file never replaces a non-empty one, and an older mtime
+// never replaces a newer one.
+func stalePut(dst string, size int64, mtime time.Time) string {
+	st, err := os.Stat(dst)
+	if err != nil || !st.Mode().IsRegular() {
+		return ""
+	}
+	if size == 0 && st.Size() > 0 {
+		return "refusing to overwrite non-empty file with empty file"
+	}
+	if !mtime.IsZero() && mtime.Before(st.ModTime().Truncate(time.Millisecond)) {
+		return "file on Mac is newer"
+	}
+	return ""
+}
+
 func (s *Server) syncPut(c *conn, m inMsg) any {
 	errAck := func(code, reason string) syncAckMsg {
 		s.logf("remote: sync of %q from %q refused (%s): %s", m.Path, c.name(), code, reason)
@@ -294,7 +388,7 @@ func (s *Server) syncPut(c *conn, m inMsg) any {
 	if err := ValidateSyncPath(m.Path); err != nil {
 		return errAck("bad_request", err.Error())
 	}
-	if m.Size < 0 || m.Size > SyncMaxFileSize {
+	if m.Size < 0 || m.Size > SyncMaxFileSize || !m.Resume && m.Size > syncMaxWithoutResume {
 		return errAck("bad_request", "file size out of bounds")
 	}
 	sha := strings.ToLower(strings.TrimSpace(m.SHA256))
@@ -333,6 +427,9 @@ func (s *Server) syncPut(c *conn, m inMsg) any {
 	if fileMatches(dst, m.Size, sha) {
 		removeOldPartials(dst, "")
 		return syncAckMsg{Type: "sync_ack", ID: m.ID, Status: "exists", Path: m.Path}
+	}
+	if why := stalePut(dst, m.Size, mtime); why != "" {
+		return errAck("stale", why)
 	}
 
 	dir := filepath.Dir(dst)
@@ -466,10 +563,18 @@ func (t *syncTransfer) commit() (code string, err error) {
 	err = errors.Join(t.f.Sync(), t.f.Close())
 	t.f = nil
 	if err == nil {
-		err = commitAtomic(t.tmp, t.dst, t.mtime)
+		if t.rel == "labels.jsonl" {
+			err = mergeLabels(t.dst, t.tmp, t.mtime)
+		} else {
+			err = commitAtomic(t.tmp, t.dst, t.mtime)
+		}
 	}
 	if err != nil {
-		t.abort()
+		if !t.resume {
+			t.abort()
+		} else {
+			t.tmp = ""
+		}
 		return "io", err
 	}
 	t.tmp = ""
@@ -514,8 +619,17 @@ func (s *Server) feedSync(c *conn, payload []byte) {
 		return
 	}
 	if len(chunk.Data) > 0 {
-		if _, err := tr.f.Write(chunk.Data); err != nil {
-			failLocked("io", err.Error())
+		if _, err := syncWrite(tr.f, chunk.Data); err != nil {
+			id, rel, why := tr.id, tr.rel, err.Error()
+			if tr.resume && tr.f.Truncate(tr.written) == nil {
+				tr.breakOff("io: " + why)
+			} else {
+				s.logf("remote: sync of %s from %q failed at %d of %d B (io): %s; the next one starts again from 0", rel, c.name(), tr.written, tr.size, why)
+				tr.abort()
+			}
+			c.sync = nil
+			c.syncMu.Unlock()
+			s.queue(c, syncAckMsg{Type: "sync_ack", ID: id, Status: "error", Path: rel, Code: "io", Reason: why})
 			return
 		}
 		_, _ = tr.hash.Write(chunk.Data)
@@ -556,6 +670,10 @@ func (s *Server) finishSync(c *conn, tr *syncTransfer) syncAckMsg {
 	if hex.EncodeToString(tr.hash.Sum(nil)) != tr.wantSHA {
 		tr.abort()
 		return fail("checksum", "sha256 mismatch")
+	}
+	if why := stalePut(tr.dst, tr.size, tr.mtime); why != "" {
+		tr.abort()
+		return fail("stale", why)
 	}
 	if code, err := tr.commit(); err != nil {
 		return fail(code, err.Error())

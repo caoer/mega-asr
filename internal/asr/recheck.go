@@ -163,9 +163,20 @@ type extraKey struct{}
 // stands.
 var ErrRecheckCut = errors.New("asr: recheck: the hot-word pass did not end at EOG")
 
+// ErrCut is a plain-pass decode cut short at the CLI's loop guard (loopMark on
+// stderr). Transcribe returns the cleaned text before the loop alongside ErrCut
+// so the session keeps those words while counting the window as a failed chunk.
+var ErrCut = errors.New("asr: decode cut at loop guard")
+
 // cutMark is the CLI's stderr line for a hot-word pass dropped at the loop
-// guard or the cap (runtime/funasr-cli-serve.patch).
-const cutMark = "[hotwords] pass ended at"
+// guard or the cap (runtime/funasr-cli-serve.patch). loopMark is emitted when
+// any pass hits the loop guard; hwLoopDrop follows loopMark when a discarded
+// hot-word pass was the one that looped.
+const (
+	cutMark    = "[hotwords] pass ended at"
+	loopMark   = "[loop] "
+	hwLoopDrop = "[hotwords] pass ended at the loop guard"
+)
 
 // recheck reports a decode a Recheck asked for.
 func recheck(ctx context.Context) bool {

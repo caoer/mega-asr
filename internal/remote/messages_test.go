@@ -48,7 +48,9 @@ func makeMessageVectors() []messageVector {
 			return r
 		}()}},
 		{"take", takeMsg{Type: "take", Take: take, Final: "undelivered", Why: "deliver_failed"}},
-		{"text", textMsg{Type: "text", Take: take, Text: "你好，\"Mega\" \\ <Voice>"}},
+		{"text", textMsg{Type: "text", Take: take, Text: "你好，\"Mega\" \\ <Voice>", Samples: 48000}},
+		{"text without samples", textMsg{Type: "text", Take: take, Text: "你好，\"Mega\" \\ <Voice>"}},
+		{"text with a hole", textMsg{Type: "text", Take: take, Text: "前半句", Failed: 2, Samples: 48000}},
 	}
 	out := make([]messageVector, len(msgs))
 	for i, m := range msgs {

@@ -2,6 +2,7 @@ package meeting
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -121,7 +122,7 @@ func (p *Processor) Process(ctx context.Context, dir string) (Outcome, error) {
 		for _, ck := range t.chunks {
 			o.Chunks++
 			o.AudioS += ck.Length.Seconds()
-			if ck.Err != nil {
+			if ck.Err != nil && !errors.Is(ck.Err, asr.ErrCut) {
 				o.Failed++
 				continue
 			}
@@ -228,7 +229,7 @@ func (p *Processor) redecode(ctx context.Context, t *track, ck session.Chunk, wo
 		}
 		text, err := p.ASR.Transcribe(ctx, path, false)
 		os.Remove(path)
-		if err != nil {
+		if err != nil && !errors.Is(err, asr.ErrCut) {
 			return "", err
 		}
 		parts = append(parts, text)

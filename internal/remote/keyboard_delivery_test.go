@@ -66,7 +66,7 @@ func TestPhoneTextWriteFailureAndStalledWriter(t *testing.T) {
 			c := newConn(s, false)
 			runDeliveryWriter(t, c)
 			result := make(chan error, 1)
-			go func() { result <- c.DeliverText("take1", "hello") }()
+			go func() { result <- c.DeliverText("take1", "hello", 0, 1600) }()
 			select {
 			case err := <-result:
 				if err == nil {
@@ -94,7 +94,7 @@ func TestPhoneTextFullFIFODeadline(t *testing.T) {
 		c.out <- textDelivery{message: []byte(`{}`)}
 	}
 	result := make(chan error, 1)
-	go func() { result <- c.DeliverText("take1", "hello") }()
+	go func() { result <- c.DeliverText("take1", "hello", 0, 1600) }()
 	select {
 	case err := <-result:
 		if err == nil || !strings.Contains(err.Error(), "timeout") {
@@ -133,7 +133,7 @@ func TestPhoneTextExactEncodedBoundary(t *testing.T) {
 			c := newConn(s, false)
 			runDeliveryWriter(t, c)
 			message := text + strings.Repeat("x", extra)
-			err := c.DeliverText("take1", message)
+			err := c.DeliverText("take1", message, 0, 0)
 			if extra != 0 {
 				if err == nil {
 					t.Fatal("oversize message accepted")

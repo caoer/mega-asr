@@ -29,9 +29,10 @@ func WriteWAV(w io.Writer, samples []int16) error {
 	return binary.Write(w, binary.LittleEndian, samples)
 }
 
-// ReadWAV reads a canonical 16 kHz mono S16LE WAV as WriteWAV writes it. The
-// samples are the ones the header's data size names — what an ASR reader
-// sees — or fewer when the file is shorter than its header says.
+// ReadWAV reads a canonical 16 kHz mono S16LE WAV as WriteWAV writes it. It
+// returns the header-declared samples, or an error when the header is
+// unpatched with audio bytes present, the file is shorter than the header's
+// data size, or the data size is odd.
 func ReadWAV(path string) ([]int16, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -43,7 +44,14 @@ func ReadWAV(path string) ([]int16, error) {
 		return nil, fmt.Errorf("%s: not a 16 kHz mono 16-bit WAV", path)
 	}
 	data := b[44:]
-	if n := int(le.Uint32(b[40:])); n < len(data) {
+	n := int(le.Uint32(b[40:]))
+	if n == 0 && len(data) > 0 {
+		return nil, fmt.Errorf("%s: unpatched WAV header (%d bytes of audio)", path, len(data))
+	}
+	if n > len(data) || n%2 != 0 {
+		return nil, fmt.Errorf("%s: truncated or odd WAV data (header %d bytes, file %d bytes)", path, n, len(data))
+	}
+	if n < len(data) {
 		data = data[:n]
 	}
 	s := make([]int16, len(data)/2)

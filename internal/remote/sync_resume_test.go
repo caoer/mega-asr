@@ -3,14 +3,18 @@ package remote
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/coder/websocket"
 )
@@ -296,5 +300,307 @@ func TestSyncSameFileOnTwoConnectionsIsWholeWhenAcknowledged(t *testing.T) {
 				t.Fatalf("take %d, resume %v: %d of %d B in the end (%v)", i, resume, len(got), len(data), err)
 			}
 		}
+	}
+}
+
+// A phone without resume after one that left a partial file (an older build
+// put back): it is answered as ever, starts at 0 and arrives whole.
+func TestSyncPhoneWithoutResumeAfterAKeptPartial(t *testing.T) {
+	dir, _, connect := syncResumeServer(t)
+	const rel = "utterances/20260504-091000.wav"
+	data := testTake(5*SyncChunkMax + 9)
+	ph := connect()
+	ph.feed(ph.put("cut", rel, data, true), data, 2*SyncChunkMax)
+	ph.put("sent", "utterances/20260504-091000.txt", []byte("x"), true)
+	if len(partials(t, dir)) == 0 {
+		t.Fatal("no partial file was kept")
+	}
+	old := connect()
+	ack := old.put("old", rel, data, false)
+	want := map[string]bool{"type": true, "id": true, "status": true, "path": true, "transfer": true, "chunk_max": true, "now_ms": true}
+	for k := range ack {
+		if !want[k] {
+			t.Errorf("an old phone is answered with %q: %v", k, ack)
+		}
+	}
+	if from := old.feed(ack, data, len(data)); from != 0 {
+		t.Fatalf("starts at %d", from)
+	}
+	if ack := readSyncAck(t, old.ws); ack["status"] != "ok" {
+		t.Fatalf("got %v", ack)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "iphone-111d", rel)); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("file differs (%v)", err)
+	}
+	if ack := old.put("again", rel, data, false); ack["status"] != "exists" {
+		t.Fatalf("got %v", ack)
+	}
+}
+
+func TestSyncSizeLimitDependsOnResume(t *testing.T) {
+	_, _, connect := syncResumeServer(t)
+	ph := connect()
+	for i, c := range []struct {
+		size   int
+		resume bool
+		want   string
+	}{
+		{64 << 20, false, "ready"}, {64<<20 + 1, false, "error"}, {64<<20 + 1, true, "ready"},
+		{SyncMaxFileSize, true, "ready"}, {SyncMaxFileSize + 1, true, "error"},
+	} {
+		id := fmt.Sprint("size-", i)
+		send(t, ph.ws, map[string]any{"type": "sync_put", "id": id, "path": "utterances/20260504-091000.wav",
+			"size": c.size, "sha256": shaHex([]byte(id)), "resume": c.resume})
+		if ack := readSyncAck(t, ph.ws); ack["id"] != id || ack["status"] != c.want {
+			t.Errorf("%d B, resume %v: got %v, want %s", c.size, c.resume, ack, c.want)
+		}
+	}
+}
+
+func TestSyncRefusesOlderMtimeAndEmptyOverwrite(t *testing.T) {
+	dir, _, connect := syncResumeServer(t)
+	const rel = "labels.jsonl"
+	v1 := []byte("{\"take\":\"a\"}\n")
+	v2 := []byte("{\"take\":\"a\"}\n{\"take\":\"b\"}\n")
+	t1 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	t2 := t1.Add(10 * time.Second)
+	t3 := t2.Add(10 * time.Second)
+
+	// 1. In-flight race: conn A starts v1 (older mtime) before v2 lands; conn B lands v2; A finishes -> refused.
+	a, b := connect(), connect()
+	send(t, a.ws, map[string]any{"type": "sync_put", "id": "race-v1", "path": rel,
+		"size": len(v1), "sha256": shaHex(v1), "mtime_ms": t1.UnixMilli(), "resume": true})
+	readyA := readSyncAck(t, a.ws)
+	if readyA["status"] != "ready" {
+		t.Fatalf("race v1 ready = %v", readyA)
+	}
+	send(t, b.ws, map[string]any{"type": "sync_put", "id": "race-v2", "path": rel,
+		"size": len(v2), "sha256": shaHex(v2), "mtime_ms": t2.UnixMilli(), "resume": true})
+	readyB := readSyncAck(t, b.ws)
+	b.feed(readyB, v2, len(v2))
+	if ack := readSyncAck(t, b.ws); ack["status"] != "ok" {
+		t.Fatalf("v2 ack = %v", ack)
+	}
+	a.feed(readyA, v1, len(v1))
+	if ack := readSyncAck(t, a.ws); ack["status"] != "error" || ack["code"] != "stale" {
+		t.Fatalf("late v1 commit = %v, want stale", ack)
+	}
+
+	// 2. Direct put of older mtime is refused at sync_put.
+	send(t, b.ws, map[string]any{"type": "sync_put", "id": "old-put", "path": rel,
+		"size": len(v1), "sha256": shaHex(v1), "mtime_ms": t1.UnixMilli(), "resume": true})
+	if ack := readSyncAck(t, b.ws); ack["status"] != "error" || ack["code"] != "stale" {
+		t.Fatalf("older put = %v, want stale", ack)
+	}
+
+	// 3. Direct put of 0-byte file over non-empty file is refused even with newer mtime.
+	send(t, b.ws, map[string]any{"type": "sync_put", "id": "empty-put", "path": rel,
+		"size": 0, "sha256": shaHex(nil), "mtime_ms": t3.UnixMilli(), "resume": true})
+	if ack := readSyncAck(t, b.ws); ack["status"] != "error" || ack["code"] != "stale" {
+		t.Fatalf("empty overwrite = %v, want stale", ack)
+	}
+
+	got, err := os.ReadFile(filepath.Join(dir, "iphone-111d", rel))
+	if err != nil || !bytes.Equal(got, v2) {
+		t.Fatalf("file on disk = %q (%v), want v2", got, err)
+	}
+}
+
+func TestSyncWriteErrorKeepsPartialForResume(t *testing.T) {
+	dir, _, connect := syncResumeServer(t)
+	const rel = "utterances/20260504-091500.wav"
+	data := testTake(4*SyncChunkMax + 500)
+
+	var failOnce atomic.Bool
+	failOnce.Store(true)
+	origWrite := syncWrite
+	t.Cleanup(func() { syncWrite = origWrite })
+	syncWrite = func(f *os.File, b []byte) (int, error) {
+		off, _ := f.Seek(0, io.SeekCurrent)
+		if off == 2*SyncChunkMax && failOnce.CompareAndSwap(true, false) {
+			// Simulate a partial write followed by ENOSPC.
+			n, _ := f.Write(b[:min(100, len(b))])
+			return n, errors.New("no space left on device")
+		}
+		return f.Write(b)
+	}
+
+	ph := connect()
+	ack := ph.put("w1", rel, data, true)
+	ph.feed(ack, data, 3*SyncChunkMax)
+	if errAck := readSyncAck(t, ph.ws); errAck["status"] != "error" || errAck["code"] != "io" {
+		t.Fatalf("write failure ack = %v, want io", errAck)
+	}
+	if len(partials(t, dir)) == 0 {
+		t.Fatal("partial was deleted after write error")
+	}
+
+	// Space freed: next put resumes from exact pre-error offset and delivers whole file.
+	ack2 := ph.put("w2", rel, data, true)
+	off, ok := ack2["offset"].(float64)
+	if !ok || int(off) != 2*SyncChunkMax {
+		t.Fatalf("resumed at %v, want %d (ack=%v)", ack2["offset"], 2*SyncChunkMax, ack2)
+	}
+	ph.feed(ack2, data, len(data))
+	if okAck := readSyncAck(t, ph.ws); okAck["status"] != "ok" {
+		t.Fatalf("final ack = %v, want ok", okAck)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "iphone-111d", rel)); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("file mismatch after resume (%v)", err)
+	}
+}
+
+func TestSyncSequenceErrorKeepsPartialForResume(t *testing.T) {
+	dir, _, connect := syncResumeServer(t)
+	const rel = "utterances/20260504-092000.wav"
+	data := testTake(4*SyncChunkMax + 123)
+
+	ph := connect()
+	ack := ph.put("seq1", rel, data, true)
+	ph.feed(ack, data, SyncChunkMax)
+	tid, err := strconv.ParseUint(ack["transfer"].(string), 16, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badChunk, err := SyncChunk{Transfer: tid, Offset: uint32(2 * SyncChunkMax), Last: false,
+		Data: data[2*SyncChunkMax : 3*SyncChunkMax]}.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ph.ws.Write(context.Background(), websocket.MessageBinary, badChunk); err != nil {
+		t.Fatal(err)
+	}
+	if errAck := readSyncAck(t, ph.ws); errAck["status"] != "error" || errAck["code"] != "sequence" {
+		t.Fatalf("sequence error ack = %v, want sequence", errAck)
+	}
+	if len(partials(t, dir)) == 0 {
+		t.Fatal("partial was deleted on sequence error")
+	}
+	ack2 := ph.put("seq2", rel, data, true)
+	if off := int(ack2["offset"].(float64)); off != SyncChunkMax {
+		t.Fatalf("resumed at %d, want %d", off, SyncChunkMax)
+	}
+}
+
+// Finding 38: a kept partial that already has full length but wrong bytes must
+// fail the hash check, restart from 0, and never be committed as ok.
+func TestSyncFullLengthCorruptPartialRestartsFromZero(t *testing.T) {
+	dir, _, connect := syncResumeServer(t)
+	const rel = "utterances/20260504-092500.wav"
+	data := testTake(3*SyncChunkMax + 33)
+	dst := filepath.Join(dir, "iphone-111d", rel)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	corrupt := bytes.Repeat([]byte{0x5a}, len(data))
+	if bytes.Equal(corrupt, data) {
+		t.Fatal("test setup: corrupt equals data")
+	}
+	part := partialPath(dst, shaHex(data))
+	if err := os.WriteFile(part, corrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ph := connect()
+	ack := ph.put("corrupt-full", rel, data, true)
+	if ack["status"] != "ready" {
+		t.Fatalf("corrupt full-length partial ack = %v, want ready", ack)
+	}
+	if off, _ := ack["offset"].(float64); off != 0 {
+		t.Fatalf("corrupt full-length partial offset = %v, want 0", ack["offset"])
+	}
+	if _, err := os.Stat(dst); err == nil {
+		t.Fatal("corrupt file was committed to dst")
+	}
+
+	if from := ph.feed(ack, data, len(data)); from != 0 {
+		t.Fatalf("feed started at %d, want 0", from)
+	}
+	if okAck := readSyncAck(t, ph.ws); okAck["status"] != "ok" {
+		t.Fatalf("final ack = %v, want ok", okAck)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("committed file mismatch (%v)", err)
+	}
+	if left := partials(t, dir); len(left) != 0 {
+		t.Fatalf("partials left behind: %v", left)
+	}
+}
+
+// Finding 32 (reinstall/restore): a newer, shorter labels.jsonl from a
+// reinstalled or restored phone merges with existing rows on the Mac instead
+// of wiping them, including on the full-length partial commit path.
+func TestSyncLabelsMergePreservesExistingRows(t *testing.T) {
+	dir, _, connect := syncResumeServer(t)
+	const rel = "labels.jsonl"
+	dst := filepath.Join(dir, "iphone-111d", rel)
+	ph := connect()
+
+	t1 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	t2 := t1.Add(10 * time.Second)
+	t3 := t2.Add(10 * time.Second)
+	t4 := t3.Add(10 * time.Second)
+	t5 := t4.Add(10 * time.Second)
+
+	putLabels := func(id string, body []byte, mt time.Time) {
+		t.Helper()
+		send(t, ph.ws, map[string]any{"type": "sync_put", "id": id, "path": rel,
+			"size": len(body), "sha256": shaHex(body), "mtime_ms": mt.UnixMilli(), "resume": true})
+		ack := readSyncAck(t, ph.ws)
+		if ack["status"] == "ok" {
+			return
+		}
+		ph.feed(ack, body, len(body))
+		if okAck := readSyncAck(t, ph.ws); okAck["status"] != "ok" {
+			t.Fatalf("%s final ack = %v, want ok", id, okAck)
+		}
+	}
+
+	r1 := "{\"id\":\"20261225-010001\",\"ref\":\"one\"}\n"
+	r2 := "{\"id\":\"20261225-010002\",\"ref\":\"two\"}\n"
+	r3 := "{\"id\":\"20261225-010003\",\"ref\":\"three\"}\n"
+	r4 := "{\"id\":\"20261225-010004\",\"ref\":\"four\"}\n"
+	r5 := "{\"id\":\"20261225-010005\",\"ref\":\"five\"}\n"
+
+	// 1. Initial sync + normal append keeps exact bytes.
+	putLabels("l1", []byte(r1+r2), t1)
+	putLabels("l2", []byte(r1+r2+r3), t2)
+	got, err := os.ReadFile(dst)
+	if err != nil || string(got) != r1+r2+r3 {
+		t.Fatalf("after normal append = %q (%v)", got, err)
+	}
+
+	// 2. Reinstalled phone sends only r4 with newer mtime -> existing rows preserved.
+	putLabels("l3", []byte(r4), t3)
+	got, err = os.ReadFile(dst)
+	if err != nil || string(got) != r1+r2+r3+r4 {
+		t.Fatalf("after reinstall put = %q (%v), want r1..r4", got, err)
+	}
+
+	// 3. Second label after reinstall sends r4+r5 -> r4 deduplicated, r5 appended.
+	putLabels("l4", []byte(r4+r5), t4)
+	got, err = os.ReadFile(dst)
+	if err != nil || string(got) != r1+r2+r3+r4+r5 {
+		t.Fatalf("after post-reinstall append = %q (%v), want r1..r5", got, err)
+	}
+
+	// 4. Full-length partial commit path (have == m.Size) also merges instead of overwriting.
+	r6 := "{\"id\":\"20261225-010006\",\"ref\":\"six\"}\n"
+	part := partialPath(dst, shaHex([]byte(r6)))
+	if err := os.WriteFile(part, []byte(r6), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	send(t, ph.ws, map[string]any{"type": "sync_put", "id": "l5", "path": rel,
+		"size": len(r6), "sha256": shaHex([]byte(r6)), "mtime_ms": t5.UnixMilli(), "resume": true})
+	if ack := readSyncAck(t, ph.ws); ack["status"] != "ok" {
+		t.Fatalf("full-length partial labels ack = %v, want ok", ack)
+	}
+	got, err = os.ReadFile(dst)
+	if err != nil || string(got) != r1+r2+r3+r4+r5+r6 {
+		t.Fatalf("after full-length partial merge = %q (%v), want r1..r6", got, err)
+	}
+	if m, _ := filepath.Glob(filepath.Join(filepath.Dir(dst), ".sync-*")); len(m) != 0 {
+		t.Fatalf("temp/partial files left behind: %v", m)
 	}
 }

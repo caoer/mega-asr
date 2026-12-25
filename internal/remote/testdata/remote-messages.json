@@ -38,7 +38,15 @@
     },
     {
       "name": "text",
+      "text": "{\"type\":\"text\",\"take\":\"20261020-101500\",\"text\":\"你好，\\\"Mega\\\" \\\\ \\u003cVoice\\u003e\",\"samples\":48000,\"now_ms\":1770000000123}"
+    },
+    {
+      "name": "text without samples",
       "text": "{\"type\":\"text\",\"take\":\"20261020-101500\",\"text\":\"你好，\\\"Mega\\\" \\\\ \\u003cVoice\\u003e\",\"now_ms\":1770000000123}"
+    },
+    {
+      "name": "text with a hole",
+      "text": "{\"type\":\"text\",\"take\":\"20261020-101500\",\"text\":\"前半句\",\"failed_chunks\":2,\"samples\":48000,\"now_ms\":1770000000123}"
     }
   ]
 }

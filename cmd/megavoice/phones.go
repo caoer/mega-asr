@@ -102,15 +102,21 @@ type phoneSink struct {
 }
 
 func (p *phoneSink) Capture() session.Target { return phoneTarget{} }
-func (p *phoneSink) Deliver(_ session.Target, text string) error {
+func (p *phoneSink) Deliver(t session.Target, text string) error {
+	return p.DeliverStream(t, text, 0, 0)
+}
+func (p *phoneSink) DeliverStream(_ session.Target, text string, failed, samples int) error {
 	<-p.ready
-	return p.out.DeliverText(p.take, text)
+	return p.out.DeliverText(p.take, text, failed, samples)
 }
 func (*phoneSink) Submit(session.Target) error {
 	return errors.New(l10n.T("iPhone 键盘不发送 Mac Enter", "The iPhone keyboard doesn't send the Mac's Enter"))
 }
 
-var _ remote.StreamTakes = phoneTakes{}
+var (
+	_ remote.StreamTakes      = phoneTakes{}
+	_ session.StreamDeliverer = (*phoneSink)(nil)
+)
 
 func (p phoneTakes) Stop(via, take string, send bool) error {
 	ok := false

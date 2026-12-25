@@ -90,6 +90,14 @@ type ClipDeliverer interface {
 	DeliverClip(t Target, text, clip string) error
 }
 
+// StreamDeliverer is a phone keyboard's Deliverer: it receives the take's
+// text together with how many chunks failed (a hole) and how many 16 kHz
+// samples the Mac heard for this take (the phone's proof that the text covers
+// everything it sent).
+type StreamDeliverer interface {
+	DeliverStream(t Target, text string, failed, samples int) error
+}
+
 // ErrMaybeSent marks a Deliver error after which the text may have reached
 // the target anyway: a send command that ran out of time.
 var ErrMaybeSent = l10n.Err("可能已发送", "may have been sent")
@@ -400,6 +408,9 @@ type take struct {
 	fromBackup     bool
 	backupComplete bool  // every dead span is covered by a healthy backup
 	captureErr     error // final capture result, including a failure discovered during Stop
+	// writeErr: the WAV's failed write, after which no block reached it; set
+	// on the take's own goroutine before finish.
+	writeErr error
 	// interrupted: Interrupt closed its WAV and wrote its last lines; the
 	// recording goroutine ends without a line of its own
 	interrupted atomic.Bool
@@ -1473,6 +1484,7 @@ func (c *Controller) record(r *take, ch <-chan []int16) int {
 			}
 			if werr != nil {
 				log.Printf("session: write %s.wav: %v", r.base, werr)
+				r.writeErr = werr
 				c.mu.Lock()
 				if c.rec == r {
 					c.stopLocked("write_error", MsgSaveFailed())
@@ -1508,6 +1520,7 @@ func (c *Controller) record(r *take, ch <-chan []int16) int {
 	}
 	if err := r.file.Close(); err != nil {
 		log.Printf("session: close %s.wav: %v", r.base, err)
+		r.writeErr = errors.Join(r.writeErr, err)
 	}
 	c.mu.Lock()
 	cut := c.rec == r // the stream ended on its own
@@ -1575,7 +1588,7 @@ func (c *Controller) finish(r *take, total int) {
 		}
 		r.tee.End(stopAt, wav, total)
 	}
-	if audio.TooShort(total) && !r.fromBackup && !(r.sink != nil && r.src.Err() != nil) {
+	if audio.TooShort(total) && !r.fromBackup && r.writeErr == nil && !(r.sink != nil && r.src.Err() != nil) {
 		c.stitch(r)
 		if r.stream != nil {
 			r.stream.Abort()
@@ -1625,7 +1638,7 @@ func (c *Controller) finish(r *take, total int) {
 		raw, streamErr = r.stream.Finish(c.ctx())
 		if streamErr != nil {
 			log.Printf("session: %s: %v; transcribing it locally", filepath.Base(r.base), streamErr)
-			c.queueTake(r, false)
+			c.queueTake(r, false, total)
 		}
 	}
 	if !r.fromBackup && (r.stream == nil || streamErr != nil) {
@@ -1633,6 +1646,9 @@ func (c *Controller) finish(r *take, total int) {
 		if r.stream != nil && c.ChunkEngine != "" {
 			engine = c.ChunkEngine
 		}
+	}
+	if r.writeErr != nil && r.sink != nil && !r.fromBackup && failed == 0 {
+		failed = 1
 	}
 	if c.OnChunks != nil {
 		c.OnChunks(r.base, c.pieces(r))
@@ -1668,7 +1684,11 @@ func (c *Controller) finish(r *take, total int) {
 		}
 	}
 	if failed > 0 {
-		log.Printf("session: %d of %d chunks failed; megavoice retranscribe %s is the retry", failed, len(r.chunks), filepath.Base(r.base))
+		if r.writeErr != nil {
+			log.Printf("session: %s: wav write failed (%v); text marked incomplete", filepath.Base(r.base), r.writeErr)
+		} else {
+			log.Printf("session: %d of %d chunks failed; megavoice retranscribe %s is the retry", failed, len(r.chunks), filepath.Base(r.base))
+		}
 	}
 	saved := text
 	c.mu.Lock()
@@ -1799,6 +1819,9 @@ func (c *Controller) finish(r *take, total int) {
 	deliver := func() error { return deliverer.Deliver(target, out) }
 	if cd, ok := deliverer.(ClipDeliverer); ok && sent != "" {
 		deliver = func() error { return cd.DeliverClip(target, out, text) }
+	}
+	if sd, ok := deliverer.(StreamDeliverer); ok {
+		deliver = func() error { return sd.DeliverStream(target, out, failed, total) }
 	}
 	if err := deliver(); err != nil {
 		r.paste.Store(0) // nothing landed
@@ -2299,13 +2322,16 @@ func (c *Controller) settle(ck *chunk, text string, err error) {
 }
 
 // stitch waits for every chunk of t and joins their texts in order; failed
-// counts the chunks that have no text.
+// counts the chunks that failed or were cut short at the loop guard.
 func (c *Controller) stitch(t *take) (raw string, failed int) {
 	var parts []string
 	for _, ck := range t.chunks {
 		<-ck.done
 		if ck.err != nil {
 			failed++
+			if errors.Is(ck.err, asr.ErrCut) && ck.text != "" {
+				parts = append(parts, ck.text)
+			}
 			continue
 		}
 		parts = append(parts, ck.text)
@@ -2320,7 +2346,7 @@ func (c *Controller) pieces(t *take) []Chunk {
 	for i, ck := range t.chunks {
 		out[i] = Chunk{Offset: samplesDuration(ck.offset), Length: samplesDuration(ck.samples), Start: ck.offset, End: ck.offset + ck.samples,
 			From: ck.from, To: ck.to, Raw: ck.text, Err: ck.err}
-		if ck.err == nil {
+		if ck.err == nil || errors.Is(ck.err, asr.ErrCut) {
 			out[i].Text = c.Post.Apply(ck.text)
 		}
 	}
@@ -2351,9 +2377,9 @@ func (c *Controller) cut(t *take, s []int16, bg bool) {
 	}
 }
 
-// queueTake queues a finished take from its WAV; a WAV that cannot be read
-// is one failed chunk.
-func (c *Controller) queueTake(t *take, bg bool) {
+// queueTake queues a finished take from its WAV; a WAV that cannot be read or
+// holds a different sample count than expected records a failed chunk.
+func (c *Controller) queueTake(t *take, bg bool, expected ...int) {
 	s, err := audio.ReadWAV(t.base + ".wav")
 	if err != nil {
 		log.Printf("session: %s: %v", filepath.Base(t.base), err)
@@ -2363,6 +2389,13 @@ func (c *Controller) queueTake(t *take, bg bool) {
 		return
 	}
 	c.cut(t, s, bg)
+	if len(expected) > 0 && expected[0] > 0 && len(s) != expected[0] {
+		ck := &chunk{t: t, n: len(t.chunks) + 1,
+			err: fmt.Errorf("%s: WAV has %d samples, want %d", t.base+".wav", len(s), expected[0]),
+			done: make(chan struct{})}
+		close(ck.done)
+		t.chunks = append(t.chunks, ck)
+	}
 }
 
 // updateLocked derives the state and the view from the takes and reports

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/caoer/mega-asr/internal/asr"
 	"github.com/caoer/mega-asr/internal/audio"
 	"github.com/caoer/mega-asr/internal/l10n"
 	"github.com/caoer/mega-asr/internal/refine"
@@ -614,13 +615,18 @@ func (c *Controller) decodeQueued(ctx context.Context, base, dir string, s []int
 	stop()
 	if failed > 0 {
 		var first error
+		var nonCut int
 		for _, ck := range t.chunks {
-			if ck.err != nil {
-				first = ck.err
-				break
+			if ck.err != nil && !errors.Is(ck.err, asr.ErrCut) {
+				nonCut++
+				if first == nil {
+					first = ck.err
+				}
 			}
 		}
-		return raw, fmt.Errorf("%d of %d chunks failed: %v", failed, len(t.chunks), first)
+		if nonCut > 0 {
+			return raw, fmt.Errorf("%d of %d chunks failed: %v", nonCut, len(t.chunks), first)
+		}
 	}
 	return raw, nil
 }
