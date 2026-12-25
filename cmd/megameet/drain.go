@@ -58,7 +58,7 @@ func drainCmd(o app.LoadOpts, args []string) error {
 		return err
 	}
 	defer closeStages()
-	notify := notifier(m.Drain.Notify)
+	notify := notifier(m.Drain.Notify, "megameet-drain（"+hostName()+"）")
 	if m.Ingest.Auto {
 		in := &drain.Ingester{Command: m.Ingest.Command, Repos: m.Ingest.Repos, Runs: filepath.Join(m.Data, "ingest"), Notify: notify, Logf: log.Printf,
 			Assets: m.Ingest.Assets, AssetsRemote: m.Ingest.AssetsRemote, AssetsAnnexRemote: m.Ingest.AssetsAnnexRemote}
@@ -83,6 +83,9 @@ func drainCmd(o app.LoadOpts, args []string) error {
 	d := drain.New(c, st, fmt.Sprintf("%s:%d", hostName(), os.Getpid()))
 	d.State, d.Notify, d.Logf, d.IngestSources, d.Max = drainState(m), notify, log.Printf, m.Ingest.Sources, *most
 	d.Concurrency = m.Drain.Concurrency
+	if m.Page.URL != "" && m.Page.Slug != "" {
+		d.Page = strings.TrimRight(m.Page.URL, "/") + "/a/" + m.Page.Slug
+	}
 	if *concurrency > 0 {
 		d.Concurrency = *concurrency
 	}
@@ -182,14 +185,23 @@ func alignStage(c *pages.Client, m app.MeetingConfig) func(ctx context.Context, 
 }
 
 // notifier sends a line through the configured program; none only logs.
-func notifier(argv []string) func(string) {
+// notifier runs argv with the line as its last argument; sender signs the
+// post (CCC_TELEGRAM_SENDER, which ccc-telegram puts in its footer) unless
+// the environment names one already.
+func notifier(argv []string, sender string) func(string) {
 	if len(argv) == 0 {
 		return nil
+	}
+	env := os.Environ()
+	if os.Getenv("CCC_TELEGRAM_SENDER") == "" {
+		env = append(env, "CCC_TELEGRAM_SENDER="+sender)
 	}
 	return func(line string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		out, err := exec.CommandContext(ctx, argv[0], append(argv[1:], line)...).CombinedOutput()
+		cmd := exec.CommandContext(ctx, argv[0], append(argv[1:], line)...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
 		if err != nil {
 			log.Printf("notify %s: %v: %s", argv[0], err, strings.TrimSpace(string(out)))
 		}

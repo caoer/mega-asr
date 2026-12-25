@@ -121,9 +121,9 @@ func (n *Namer) Stage(ctx context.Context, id, dir string, rec map[string]any, f
 	n.logf("names rec.%s: %d windows, %d calls, %d failed, %d texts changed, %d edits refused by the guards, %.0f s%s",
 		id, rep.Windows, rep.Calls, rep.Failed, len(rep.Changes), len(rep.Dropped), rep.WallS, map[bool]string{true: "; refused: " + rep.Refused}[rep.Refused != ""])
 	if rep.Refused != "" {
-		n.notify(fmt.Sprintf("megameet: rec.%s: names pass stopped (%s); %d/%d windows skipped", id, oneLine(rep.Refused), rep.Windows-rep.Calls, rep.Windows))
+		n.notify(fmt.Sprintf("<b>%s的人名校正中途停了</b>：校正用的模型拒绝了请求，%d 段里有 %d 段没有校正。不会马上重试：这场会议下次再被处理时（比如在会议页面点 Re-ingest）会再校正。", recName(rec), rep.Windows, rep.Windows-rep.Calls))
 	} else if rep.Calls == 0 && rep.Failed > 0 {
-		n.notify(fmt.Sprintf("megameet: rec.%s: names pass failed all %d/%d windows (0 succeeded)", id, rep.Failed, rep.Windows))
+		n.notify(fmt.Sprintf("<b>%s的人名校正全部失败</b>（%d 段都没成功），文字保持原样。不会马上重试：这场会议下次再被处理时（比如在会议页面点 Re-ingest）会再校正。", recName(rec), rep.Windows))
 	}
 	sum := map[string]any{"at": rep.At, "people": rep.People, "changes": len(rep.Changes), "calls": rep.Calls, "failed": rep.Failed}
 	if rep.Refused != "" {

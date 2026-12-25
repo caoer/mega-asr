@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"os"
 	"os/exec"
@@ -378,10 +379,9 @@ func (in *Ingester) Ingest(ctx context.Context, id, dir string, rec map[string]a
 	if in.Assets == "" {
 		// no assets checkout: nothing to back up into
 	} else if err := in.Backup(ctx, meeting.Bundle+"/audio/rec.json", backup); err != nil {
-		line := fmt.Sprintf("megameet: rec.%s is in the wiki (%s) but its rec.json backup did not land in %s: %s", id, w.Commit, filepath.Base(in.Assets), oneLine(err.Error()))
-		in.logf("%s", line)
+		in.logf("rec.%s is in the wiki (%s) but its rec.json backup did not land in %s: %s", id, w.Commit, filepath.Base(in.Assets), oneLine(err.Error()))
 		if in.Notify != nil {
-			in.Notify(line)
+			in.Notify(backupLine(recName(rec), filepath.Base(in.Assets)))
 		}
 	}
 	if in.Notify != nil {
@@ -477,24 +477,16 @@ func (in *Ingester) Status(id string) (map[string]any, bool) {
 // ingestedLine is the one message per ingested meeting: where it was filed
 // and the run's open questions (notes.md, at most five).
 func ingestedLine(id string, rec map[string]any, w Wiki, out string) string {
-	title, _ := rec["title"].(string)
-	if title == "" {
-		title = id
-	}
-	commit := w.Commit
-	if len(commit) > 9 {
-		commit = commit[:9]
-	}
 	notes, _ := os.ReadFile(filepath.Join(out, "notes.md"))
 	q := strings.TrimSpace(string(notes))
-	if q == "" || strings.EqualFold(strings.Trim(q, ". "), "none") {
-		q = "none"
+	ask := "没有要问你的。"
+	if q != "" && !strings.EqualFold(strings.Trim(q, ". "), "none") {
+		if r := []rune(q); len(r) > 3000 { // the post stays under Telegram's 4096
+			q = string(r[:3000]) + "…"
+		}
+		ask = "要你回答的问题：\n" + html.EscapeString(q)
 	}
-	line := fmt.Sprintf("megameet: «%s» is in the wiki: %s (%s, rec.%s)\nQuestions:\n%s", title, w.Page, commit, id, q)
-	if r := []rune(line); len(r) > 3500 { // under Telegram's 4096
-		line = string(r[:3500]) + "…"
-	}
-	return line
+	return fmt.Sprintf("<b>%s已经写进 wiki</b>：<code>%s</code>\n%s", recName(rec), html.EscapeString(w.Page), ask)
 }
 
 // runDir is the id's unfinished run folder, or a new one.

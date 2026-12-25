@@ -120,7 +120,8 @@ func (d *Drain) people(ctx context.Context, tries map[string]PeopleTry) (_ map[s
 			for role, name := range todo {
 				keep[peopleKey(v.ID, role)] = PeopleTry{Name: name, Outcome: "failed", At: now}
 			}
-			d.notify(fmt.Sprintf("megameet: %s: the named speakers were not resolved to people: %s (%s)", title(v), oneLine(err.Error()), d.By))
+			d.logf("rec.%s: people: %v", v.ID, err)
+			d.notify(peopleLine(v.name(), d.PeopleRetry))
 			continue
 		}
 		found := map[string]Person{}

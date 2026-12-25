@@ -283,8 +283,8 @@ func TestNamerStageStopsAndLogsOnAuthFailure(t *testing.T) {
 	if len(logs) != 1 || !strings.Contains(logs[0], "refused:") || !strings.Contains(logs[0], "401 Codex auth expired or invalid") {
 		t.Fatalf("logs = %q, want one line naming the 401 auth failure", logs)
 	}
-	if len(notices) != 1 || !strings.Contains(notices[0], "names pass stopped") || !strings.Contains(notices[0], "401 Codex auth expired or invalid") {
-		t.Fatalf("notices = %q, want one notify line naming the 401 auth failure", notices)
+	if len(notices) != 1 || !strings.Contains(notices[0], "人名校正中途停了</b>：校正用的模型拒绝了请求") || strings.Contains(notices[0], "401") {
+		t.Fatalf("notices = %q, want one plain notify line, the raw 401 in the log only", notices)
 	}
 	if err := patch(rec); err != nil {
 		t.Fatal(err)
@@ -316,7 +316,7 @@ func TestNamerStageNotifiesWhenAllWindowsFail(t *testing.T) {
 	if _, err := n.Stage(context.Background(), "r500", dir, rec, nil); err != nil {
 		t.Fatalf("Stage: %v", err)
 	}
-	if len(notices) != 1 || !strings.Contains(notices[0], "failed all 2/2 windows") {
+	if want := "<b>一场会议（没有标题和时间）的人名校正全部失败</b>（2 段都没成功），文字保持原样。不会马上重试：这场会议下次再被处理时（比如在会议页面点 Re-ingest）会再校正。"; len(notices) != 1 || notices[0] != want {
 		t.Fatalf("notices = %q, want all-windows-failed notify", notices)
 	}
 }

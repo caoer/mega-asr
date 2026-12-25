@@ -235,7 +235,7 @@ func TestStageFailureIsFailedWithOneLine(t *testing.T) {
 	if r["state"] != "failed" || r["stage"] != "asr" || !strings.Contains(r["error"].(string), "invalid data") || r["claim"] != nil {
 		t.Fatalf("record %v", r)
 	}
-	if len(lines) != 1 || !strings.Contains(lines[0], "rec.b «t» failed at asr") {
+	if want := "<b>会议「t」（3月11日 13:40）没有处理完：停在「转写」这一步，不会自动重试。</b>\n要重跑：在会议页面打开这场会议，点 Retry。\n原因：「转写」这一步出错了。"; len(lines) != 1 || lines[0] != want {
 		t.Fatalf("notify %q", lines)
 	}
 	if m.has("q.b") {
@@ -418,7 +418,7 @@ func TestAnnexFailureFailsOnceTheBackoffIsSpent(t *testing.T) {
 		!strings.Contains(r["error"].(string), "(tried again 3 times)") {
 		t.Fatalf("record %v, %d ingests", r, ingests)
 	}
-	if len(lines) != 1 || !strings.Contains(lines[0], "rec.n «t» failed at ingest") {
+	if want := "<b>会议「t」（3月11日 13:40）没有处理完：停在「写进 wiki」这一步，不会自动重试。</b>\n要重跑：在会议页面打开这场会议，点 Retry。\n原因：录音没能备份到存储，已经自动重试了 3 次。"; len(lines) != 1 || lines[0] != want {
 		t.Fatalf("notify %q", lines)
 	}
 	r["action"] = "retry"
@@ -981,7 +981,7 @@ func TestStageStallNotifiesOncePerStage(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(notes) != 1 || !strings.Contains(notes[0], "stuck in stage asr") || !strings.Contains(notes[0], "rec.slow") {
+	if len(notes) != 1 || !strings.HasPrefix(notes[0], "<b>会议「Slow Sync」（3月11日 13:40）在「转写」这一步已经 ") || !strings.Contains(notes[0], "你不用做什么") {
 		t.Fatalf("notes = %q", notes)
 	}
 }

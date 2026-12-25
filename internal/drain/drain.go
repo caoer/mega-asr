@@ -117,6 +117,7 @@ type Drain struct {
 	Concurrency int               // records processed in parallel (default 2; CAS claims and the ingest's lock keep it safe)
 	StageAlert  time.Duration     // alert once when a stage makes no progress for this long (default 20m; 0 disables)
 	State       string            // the state file `status` reads; "" keeps none
+	Page        string            // the meetings page, https://<host>/a/<slug>, that a failure post links; "" links none
 	Notify      func(line string) // one line per failed record; may be nil
 	Logf        func(format string, args ...any)
 	Now         func() time.Time
@@ -364,13 +365,14 @@ func suffix(e string) string {
 
 // view is the part of a record the drain decides on.
 type view struct {
-	ID       string `json:"id"`
-	Source   string `json:"source"`
-	Title    string `json:"title"`
-	State    string `json:"state"`
-	Action   string `json:"action"`
-	Attempts int    `json:"attempts"`
-	Claim    *struct {
+	ID           string `json:"id"`
+	Source       string `json:"source"`
+	Title        string `json:"title"`
+	DisplayTitle string `json:"display_title"`
+	State        string `json:"state"`
+	Action       string `json:"action"`
+	Attempts     int    `json:"attempts"`
+	Claim        *struct {
 		By      string    `json:"by"`
 		At      string    `json:"at"`
 		Expires time.Time `json:"expires"`
@@ -519,7 +521,7 @@ func (d *Drain) one(ctx context.Context, id string) Result {
 	}
 	d.logf("%s: claimed for %s (attempt %d)", key, job, v.Attempts+1)
 
-	c := &claim{d: d, key: key, at: at, recTitle: title(v), stage: fmt.Sprint(raw["stage"]), stageSince: now, stagePoke: make(chan struct{}, 1)}
+	c := &claim{d: d, key: key, at: at, recName: v.name(), stage: fmt.Sprint(raw["stage"]), stageSince: now, stagePoke: make(chan struct{}, 1)}
 	wctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	stop := c.heartbeat(wctx, cancel)
@@ -578,7 +580,12 @@ func (d *Drain) one(ctx context.Context, id string) Result {
 			res.Error += "; and the failed state was not written: " + err.Error()
 		}
 		d.unqueue(ctx, id)
-		d.notify(fmt.Sprintf("megameet: %s failed at %s: %s (%s)", title(v), stage, oneLine(msg), d.By))
+		retries := 0
+		if v.Retry != nil && v.Action == "" {
+			retries = v.Retry.N
+		}
+		d.logf("%s: failed at %s: %s", key, stage, oneLine(msg))
+		d.notify(d.failedLine(v, stage, werr, retries))
 		return res
 	}
 	res.Outcome = fin.outcome
@@ -608,13 +615,6 @@ func (d *Drain) one(ctx context.Context, id string) Result {
 		d.unqueue(ctx, id)
 	}
 	return res
-}
-
-func title(v view) string {
-	if v.Title != "" {
-		return fmt.Sprintf("rec.%s «%s»", v.ID, v.Title)
-	}
-	return "rec." + v.ID
 }
 
 func oneLine(s string) string {
@@ -751,7 +751,7 @@ func (d *Drain) names(ctx context.Context, c *claim, v view, dir string, all boo
 		return err
 	}
 	d.logf("%s: names: %v", c.key, err)
-	d.notify(fmt.Sprintf("megameet: %s: names not corrected: %s (%s)", title(v), oneLine(err.Error()), d.By))
+	d.notify(namesLine(v.name()))
 	return nil
 }
 
@@ -814,7 +814,7 @@ func (d *Drain) summarize(ctx context.Context, c *claim, v view, dir string) {
 		return // a lost claim or a stop shows at the next write
 	}
 	d.logf("%s: summary: %v", c.key, err)
-	d.notify(fmt.Sprintf("megameet: %s not titled or summarized: %s (%s)", title(v), oneLine(err.Error()), d.By))
+	d.notify(summaryLine(v.name()))
 }
 
 // ingest runs the ingest, once more after a failure that is not the annex
@@ -1016,11 +1016,11 @@ func hasFeishuTranscript(dir string) bool {
 // claim is a record this drain holds: every write re-reads it, checks the
 // claim is still this one, and swaps it at the version read.
 type claim struct {
-	d        *Drain
-	key      string
-	at       string // claim.at as written: with By, the claim's identity
-	recTitle string
-	mu       sync.Mutex
+	d       *Drain
+	key     string
+	at      string // claim.at as written: with By, the claim's identity
+	recName string
+	mu      sync.Mutex
 
 	stageMu      sync.Mutex
 	stage        string
@@ -1156,8 +1156,8 @@ func (c *claim) heartbeat(ctx context.Context, cancel context.CancelCauseFunc) (
 					}
 					c.stageMu.Unlock()
 					if !already && stage != "" {
-						c.d.notify(fmt.Sprintf("megameet: %s stuck in stage %s for %s without progress (%s)",
-							c.recTitle, stage, minutes(c.d.StageAlert), c.d.By))
+						c.d.logf("%s: stuck in stage %s for %s without progress", c.key, stage, minutes(c.d.StageAlert))
+						c.d.notify(stuckLine(c.recName, stage, c.d.StageAlert))
 					}
 				}
 			}

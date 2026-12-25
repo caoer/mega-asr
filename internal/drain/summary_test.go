@@ -391,7 +391,7 @@ func TestDrainSummarizes(t *testing.T) {
 	if c := m.rec(t, "c"); c["title"] != "given" || c["summary"] != nil || c["state"] != "ingested" {
 		t.Fatalf("c: %v", c)
 	}
-	if len(notes) != 1 || !strings.Contains(notes[0], "rec.c «given» not titled or summarized: claude: Not logged in") {
+	if want := "<b>会议「given」（3月11日 13:40）没有生成标题和摘要</b>，其余照常处理。不会自动补上。"; len(notes) != 1 || notes[0] != want {
 		t.Fatalf("notes %q", notes)
 	}
 }

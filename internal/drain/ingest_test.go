@@ -126,7 +126,7 @@ echo "args: $*" >&2
 		t.Fatalf("wiki %+v", w)
 	}
 	// One message for the meeting: its page and the run's questions.
-	want := "megameet: «Loan desk hours» is in the wiki: minutes/m-r1.md (89abcde, rec.r1)\nQuestions:\n- What goes on the new shelf?\n- Who locks up on Sundays?\n- Does the insurance cover loaned tools?"
+	want := "<b>会议「Loan desk hours」（7月8日 17:15）已经写进 wiki</b>：<code>minutes/m-r1.md</code>\n要你回答的问题：\n- What goes on the new shelf?\n- Who locks up on Sundays?\n- Does the insurance cover loaned tools?"
 	if len(lines) != 1 || lines[0] != want {
 		t.Fatalf("notify %q", lines)
 	}
