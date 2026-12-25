@@ -71,14 +71,11 @@ func stageWords(stage string) string {
 
 // failureWhy is the failure in plain words: the ingest's own reason when it
 // gave one, else that the step went wrong.
-func failureWhy(err error, stage string, retries int) string {
+func failureWhy(err error, stage string) string {
 	var ie *IngestError
 	if errors.As(err, &ie) {
 		switch ie.Reason {
 		case "annex":
-			if retries > 0 {
-				return fmt.Sprintf("录音没能备份到存储，已经自动重试了 %d 次。", retries)
-			}
 			return "录音没能备份到存储。"
 		case "gates":
 			return "写进 wiki 前的检查没有通过。"
@@ -94,14 +91,42 @@ func failureWhy(err error, stage string, retries int) string {
 	return fmt.Sprintf("「%s」这一步出错了。", stageWords(stage))
 }
 
-// failedLine: the record failed and waits for a Retry on the page.
+// failedLine: the record failed for good, after retries tries again on its
+// own (none when Backoff is empty). It goes to whoever repairs the drain
+// (Alert): where the details are, and the page's Retry once it is fixed.
 func (d *Drain) failedLine(v view, stage string, err error, retries int) string {
-	act := "要重跑：在会议页面打开这场会议，点 Retry。"
-	if d.Page != "" {
-		act = fmt.Sprintf(`要重跑：打开 <a href="%s">会议页面上的这场会议</a>，点 Retry。`, html.EscapeString(d.Page+"#/m/"+v.ID))
+	head := "不会自动重试。"
+	if retries > 0 {
+		head = fmt.Sprintf("已经自动重试了 %d 次，都没成功，不再重试。", retries)
 	}
-	return fmt.Sprintf("<b>%s没有处理完：停在「%s」这一步，不会自动重试。</b>\n%s\n原因：%s",
-		v.name(), stageWords(stage), act, failureWhy(err, stage, retries))
+	host, _, _ := strings.Cut(d.By, ":")
+	where := "这场会议"
+	if d.Page != "" {
+		where = fmt.Sprintf(`<a href="%s">会议页面上的这场会议</a>`, html.EscapeString(d.Page+"#/m/"+v.ID))
+	}
+	return fmt.Sprintf("<b>%s没有处理完：停在「%s」这一步，%s</b>\n原因：%s\n详情在 %s 的 megameet-drain 日志里，找 <code>rec.%s</code>。修好后在%s点 Retry 重跑。",
+		v.name(), stageWords(stage), head, failureWhy(err, stage), html.EscapeString(host), html.EscapeString(v.ID), where)
+}
+
+// importedLine: several old meetings went into the wiki in one tick (a
+// re-import), one post for all of them; asks of them had questions for him.
+func importedLine(names []string, asks int) string {
+	const most = 30
+	var b strings.Builder
+	fmt.Fprintf(&b, "<b>%d 场以前的会议重新写进了 wiki。</b>", len(names))
+	for i, n := range names {
+		if i == most {
+			fmt.Fprintf(&b, "\n还有 %d 场。", len(names)-most)
+			break
+		}
+		b.WriteString("\n" + n)
+	}
+	if asks > 0 {
+		fmt.Fprintf(&b, "\n其中 %d 场有要你回答的问题，这次没有逐条发给你。", asks)
+	} else {
+		b.WriteString("\n没有要问你的。")
+	}
+	return b.String()
 }
 
 func namesLine(name string) string {

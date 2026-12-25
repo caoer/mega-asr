@@ -234,7 +234,9 @@
 # retention_days = 30        # the local copy stays this long after upload
 
 [meeting.drain]
-# notify = []                # a program the one-line failure report is appended to, e.g. ["ccc-telegram", "sendAsBot"]; empty only logs it
+# notify = []                # a program each post to the owner is appended to, e.g. ["ccc-telegram", "sendAsBot"]; empty only logs it
+# alert = []                 # a program the post for a record that failed after its retries is appended to,
+#                            # e.g. ["ccc-telegram", "sendAsBot", "--topic", "<alert topic>"]; empty sends it through notify
 # concurrency = 2            # records processed in parallel (1 to 16; CAS claim and the ingest's lock keep it safe)
 # stage_alert = "20m"        # alert once when a stage makes no progress for this long; "0s" disables
 

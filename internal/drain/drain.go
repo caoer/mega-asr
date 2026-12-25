@@ -93,10 +93,14 @@ type Drain struct {
 	// PeopleRetry is how long a failed resolve of a named speaker waits
 	// before the next.
 	PeopleRetry time.Duration
-	// AnnexBackoff is how long an ingest that failed copying the audio to
-	// the annex remote (reason annex) waits before each try again; once they
-	// are spent the next such failure fails the record. Empty fails at once.
-	AnnexBackoff []time.Duration
+	// Backoff is how long a job that failed waits before each try again,
+	// whatever stage failed and why; once they are spent the next failure
+	// fails the record and posts it through Alert. Empty fails at once.
+	Backoff []time.Duration
+	// Fresh: an ingested meeting that started within Fresh of now is posted
+	// at once; an older one (a re-import of old minutes) waits for the end
+	// of the tick, where two or more go out as one summary post.
+	Fresh time.Duration
 
 	// IngestSources are the sources whose records the ingest takes on its
 	// own; others rest at aligned until a reingest action asks for it.
@@ -118,20 +122,24 @@ type Drain struct {
 	StageAlert  time.Duration     // alert once when a stage makes no progress for this long (default 20m; 0 disables)
 	State       string            // the state file `status` reads; "" keeps none
 	Page        string            // the meetings page, https://<host>/a/<slug>, that a failure post links; "" links none
-	Notify      func(line string) // one line per failed record; may be nil
+	Notify      func(line string) // the posts to the owner; may be nil
+	Alert       func(line string) // a record that failed after its retries; nil sends it through Notify
 	Logf        func(format string, args ...any)
 	Now         func() time.Time
+
+	heldMu sync.Mutex
+	held   []heldPost // this tick's ingested posts of old meetings
 }
 
 // New is a drain with the default timings: a 30 min lease renewed every
-// 5 min, uploads abandoned after 24 h, swept hourly, an annex failure tried
-// again after 10 min, 1 h and 6 h, 2 concurrent record workers, and a 20 min
-// stage stall alert.
+// 5 min, uploads abandoned after 24 h, swept hourly, a failed job tried
+// again after 10 min, 1 h and 6 h, 2 concurrent record workers, a 20 min
+// stage stall alert, and meetings older than 48 h posted once per tick.
 func New(reg Registry, st Stages, by string) *Drain {
 	return &Drain{Reg: reg, Stages: st, By: by, IngestSources: []string{"mac", "room", "phone", "file"},
 		Lease: 30 * time.Minute, Beat: 5 * time.Minute, Abandon: 24 * time.Hour, Sweep: time.Hour,
 		Mirror: 15 * time.Second, PeopleRetry: time.Hour, Concurrency: 2, StageAlert: 20 * time.Minute,
-		AnnexBackoff: []time.Duration{10 * time.Minute, time.Hour, 6 * time.Hour}, Now: time.Now}
+		Backoff: []time.Duration{10 * time.Minute, time.Hour, 6 * time.Hour}, Fresh: 48 * time.Hour, Now: time.Now}
 }
 
 // IngestError is an ingest that failed with the reason the ingest command gave
@@ -144,9 +152,9 @@ type IngestError struct {
 func (e *IngestError) Error() string { return e.Err.Error() }
 func (e *IngestError) Unwrap() error { return e.Err }
 
-// Retry is a record's scheduled try again of a job that failed for a reason
-// that passes (the record's `retry` key): Job runs once At is past; N is
-// the tries scheduled so far.
+// Retry is a record's scheduled try again of a job that failed (the
+// record's `retry` key): Job runs once At is past; N is the tries scheduled
+// so far; Reason is the ingest's reason, else the stage that failed.
 type Retry struct {
 	Reason string    `json:"reason"`
 	Job    string    `json:"job"`
@@ -321,6 +329,7 @@ func (d *Drain) Tick(ctx context.Context) (Run, error) {
 		}()
 	}
 	wg.Wait()
+	d.flushHeld()
 	run.Ended = d.Now()
 	run.Due = d.due(st, run.Results, failed)
 	st.Last = &run
@@ -435,27 +444,35 @@ func (v view) retrying() bool {
 	return v.Retry != nil && v.Retry.Job != "" && v.State != "failed"
 }
 
-// retry is the try again an ingest that failed with werr in job on v owes:
-// a failure copying the audio to the annex remote is tried again after each
-// AnnexBackoff in turn, counted from the record's last scheduled try, or
-// from none when a page action asked for this run. ok is false when it owes
-// none: the record fails.
-func (d *Drain) retry(v view, job string, werr error) (r Retry, ok bool) {
+// retry is the try again a job that failed with werr at stage on v owes:
+// any failure is tried again after each Backoff in turn, counted from the
+// record's last scheduled try, or from none when a page action asked for
+// this run. A failure at the ingest tries the ingest again (the record is
+// aligned by then); any other tries its own job. ok is false when the
+// tries are spent: the record fails.
+func (d *Drain) retry(v view, job, stage string, werr error) (r Retry, ok bool) {
+	n := tries(v)
+	if n >= len(d.Backoff) {
+		return r, false
+	}
+	reason := stage
 	var ie *IngestError
-	if !errors.As(werr, &ie) || ie.Reason != "annex" {
-		return r, false
+	if errors.As(werr, &ie) && ie.Reason != "" {
+		reason = ie.Reason
 	}
-	n := 0
-	if v.Retry != nil && v.Action == "" {
-		n = v.Retry.N
-	}
-	if n >= len(d.AnnexBackoff) {
-		return r, false
-	}
-	if job != "reingest" {
+	if stage == "ingest" && job != "reingest" {
 		job = "ingest"
 	}
-	return Retry{Reason: ie.Reason, Job: job, N: n + 1, At: d.Now().Add(d.AnnexBackoff[n]).UTC(), Error: oneLine(werr.Error())}, true
+	return Retry{Reason: reason, Job: job, N: n + 1, At: d.Now().Add(d.Backoff[n]).UTC(), Error: oneLine(werr.Error())}, true
+}
+
+// tries is how many times the drain has tried v again on its own since it
+// first failed: none when a page action asked for this run.
+func tries(v view) int {
+	if v.Retry != nil && v.Action == "" {
+		return v.Retry.N
+	}
+	return 0
 }
 
 // one claims queued record id and runs its job.
@@ -546,11 +563,11 @@ func (d *Drain) one(ctx context.Context, id string) Result {
 		}
 		return res
 	}
-	if werr != nil && stage == "ingest" {
-		if r, ok := d.retry(v, job, werr); ok {
+	if werr != nil {
+		if r, ok := d.retry(v, job, stage, werr); ok {
 			// The record keeps its state and its q.<id>; job() takes it again
 			// once r.At is past.
-			res.Outcome, res.Error = "retry", werr.Error()
+			res.Outcome, res.Error, res.Due = "retry", werr.Error(), r.At
 			if err := c.write(ctx, func(raw map[string]any) error {
 				raw["retry"] = r
 				delete(raw, "stage")
@@ -560,16 +577,16 @@ func (d *Drain) one(ctx context.Context, id string) Result {
 				res.Error += "; and the retry was not written: " + err.Error()
 				return res
 			}
-			d.logf("%s: %s failure: try %d of %d at %s", key, r.Reason, r.N, len(d.AnnexBackoff), r.At.Format(time.RFC3339))
+			d.logf("%s: failed at %s: %s; try %d of %d at %s", key, stage, oneLine(werr.Error()), r.N, len(d.Backoff), r.At.Format(time.RFC3339))
 			return res
 		}
 	}
 	if werr != nil {
 		res.Outcome, res.Error = "failed", werr.Error()
 		msg := werr.Error()
-		var ie *IngestError
-		if v.Retry != nil && v.Action == "" && errors.As(werr, &ie) && ie.Reason == v.Retry.Reason {
-			msg += fmt.Sprintf(" (tried again %d times)", v.Retry.N)
+		retries := tries(v)
+		if retries > 0 {
+			msg += fmt.Sprintf(" (tried again %d times)", retries)
 		}
 		if err := c.write(ctx, func(raw map[string]any) error {
 			raw["state"], raw["stage"], raw["error"] = "failed", stage, msg
@@ -580,12 +597,8 @@ func (d *Drain) one(ctx context.Context, id string) Result {
 			res.Error += "; and the failed state was not written: " + err.Error()
 		}
 		d.unqueue(ctx, id)
-		retries := 0
-		if v.Retry != nil && v.Action == "" {
-			retries = v.Retry.N
-		}
 		d.logf("%s: failed at %s: %s", key, stage, oneLine(msg))
-		d.notify(d.failedLine(v, stage, werr, retries))
+		d.alert(d.failedLine(v, stage, werr, retries))
 		return res
 	}
 	res.Outcome = fin.outcome
@@ -817,8 +830,8 @@ func (d *Drain) summarize(ctx context.Context, c *claim, v view, dir string) {
 	d.notify(summaryLine(v.name()))
 }
 
-// ingest runs the ingest, once more after a failure that is not the annex
-// copy's (one tries again on AnnexBackoff), and writes wiki.
+// ingest runs the ingest, once more at once after a failure that is not the
+// annex copy's (that one waits for its Backoff), and writes wiki.
 func (d *Drain) ingest(ctx context.Context, c *claim, dir string, replace bool) (finish, string, error) {
 	var w Wiki
 	var err error
@@ -839,7 +852,7 @@ func (d *Drain) ingest(ctx context.Context, c *claim, dir string, replace bool) 
 		}
 		d.logf("%s: ingest attempt %d: %v", c.key, try+1, err)
 		var ie *IngestError
-		if ctx.Err() != nil || errors.As(err, &ie) && ie.Reason == "annex" && len(d.AnnexBackoff) > 0 {
+		if ctx.Err() != nil || errors.As(err, &ie) && ie.Reason == "annex" && len(d.Backoff) > 0 {
 			break
 		}
 	}
@@ -1220,6 +1233,64 @@ func (d *Drain) notify(line string) {
 	d.logf("notify: %s", line)
 	if d.Notify != nil {
 		d.Notify(line)
+	}
+}
+
+// alert posts a record that failed after its retries: through Alert, else
+// as any other post.
+func (d *Drain) alert(line string) {
+	if d.Alert == nil {
+		d.notify(line)
+		return
+	}
+	d.logf("alert: %s", line)
+	d.Alert(line)
+}
+
+// heldPost is an ingested old meeting's post, held for the tick's summary.
+type heldPost struct {
+	name, line string
+	asks       bool
+	started    time.Time
+}
+
+// Ingested posts that the meeting in rec is in the wiki (line; asks: it
+// has questions for him): at once when it started within Fresh of now (or
+// has no start), else at the end of the tick, where one held post goes out
+// as it is and more go out as one summary.
+func (d *Drain) Ingested(rec map[string]any, line string, asks bool) {
+	started, _ := rec["started"].(string)
+	t, err := time.Parse(time.RFC3339Nano, started)
+	if err != nil || d.Fresh <= 0 || d.Now().Sub(t) < d.Fresh {
+		d.notify(line)
+		return
+	}
+	d.heldMu.Lock()
+	d.held = append(d.held, heldPost{name: recName(rec), line: line, asks: asks, started: t})
+	d.heldMu.Unlock()
+}
+
+// flushHeld sends the tick's held posts; a summary lists the meetings by
+// their start.
+func (d *Drain) flushHeld() {
+	d.heldMu.Lock()
+	held := d.held
+	d.held = nil
+	d.heldMu.Unlock()
+	switch len(held) {
+	case 0:
+	case 1:
+		d.notify(held[0].line)
+	default:
+		slices.SortStableFunc(held, func(a, b heldPost) int { return a.started.Compare(b.started) })
+		names, asks := make([]string, len(held)), 0
+		for i, h := range held {
+			names[i] = h.name
+			if h.asks {
+				asks++
+			}
+		}
+		d.notify(importedLine(names, asks))
 	}
 }
 

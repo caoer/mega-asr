@@ -39,9 +39,12 @@ type Ingester struct {
 	// a feishu record the wiki holds is not ingested again unless replace.
 	// Nil checks nothing.
 	Filed  func(token string) (Wiki, bool, error)
-	Notify func(line string) // each ingested meeting (its page and questions), and a backup that did not land; may be nil
-	Logf   func(format string, args ...any)
-	Now    func() time.Time
+	Notify func(line string) // a backup that did not land, and each ingested meeting when Ingested is nil; may be nil
+	// Ingested posts an ingested meeting (its page and questions; asks: it
+	// has questions); nil posts it through Notify.
+	Ingested func(rec map[string]any, line string, asks bool)
+	Logf     func(format string, args ...any)
+	Now      func() time.Time
 
 	mu  sync.Mutex
 	out map[string]string // id → its current run folder, for Status
@@ -384,8 +387,12 @@ func (in *Ingester) Ingest(ctx context.Context, id, dir string, rec map[string]a
 			in.Notify(backupLine(recName(rec), filepath.Base(in.Assets)))
 		}
 	}
-	if in.Notify != nil {
-		in.Notify(ingestedLine(id, rec, w, out))
+	line, asks := ingestedLine(id, rec, w, out)
+	switch {
+	case in.Ingested != nil:
+		in.Ingested(rec, line, asks)
+	case in.Notify != nil:
+		in.Notify(line)
 	}
 	return w, nil
 }
@@ -476,7 +483,7 @@ func (in *Ingester) Status(id string) (map[string]any, bool) {
 
 // ingestedLine is the one message per ingested meeting: where it was filed
 // and the run's open questions (notes.md, at most five).
-func ingestedLine(id string, rec map[string]any, w Wiki, out string) string {
+func ingestedLine(id string, rec map[string]any, w Wiki, out string) (line string, asks bool) {
 	notes, _ := os.ReadFile(filepath.Join(out, "notes.md"))
 	q := strings.TrimSpace(string(notes))
 	ask := "没有要问你的。"
@@ -484,9 +491,9 @@ func ingestedLine(id string, rec map[string]any, w Wiki, out string) string {
 		if r := []rune(q); len(r) > 3000 { // the post stays under Telegram's 4096
 			q = string(r[:3000]) + "…"
 		}
-		ask = "要你回答的问题：\n" + html.EscapeString(q)
+		ask, asks = "要你回答的问题：\n"+html.EscapeString(q), true
 	}
-	return fmt.Sprintf("<b>%s已经写进 wiki</b>：<code>%s</code>\n%s", recName(rec), html.EscapeString(w.Page), ask)
+	return fmt.Sprintf("<b>%s已经写进 wiki</b>：<code>%s</code>\n%s", recName(rec), html.EscapeString(w.Page), ask), asks
 }
 
 // runDir is the id's unfinished run folder, or a new one.

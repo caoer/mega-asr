@@ -224,27 +224,46 @@ func TestUploadedReachesAlignedWithIngestOff(t *testing.T) {
 	}
 }
 
-func TestStageFailureIsFailedWithOneLine(t *testing.T) {
+// A stage that fails keeps the record queued and tries its job again on
+// the Backoff, posting nothing; once the tries are spent it fails, posts
+// once through Alert (none to the owner), and the page's Retry runs it
+// again.
+func TestStageFailureTriesAgainThenFails(t *testing.T) {
 	m, f, l := newMem(), &fake{fail: map[string]error{"process": errors.New("decode: invalid data found")}}, &logs{}
 	uploaded(m, t, "b", nil)
-	d := newDrain(m, f.stages(true), "host-a:1", l)
-	var lines []string
+	d, now := clocked(m, f.stages(true), l)
+	var lines, alerts []string
 	d.Notify = func(s string) { lines = append(lines, s) }
-	d.Tick(context.Background())
+	d.Alert = func(s string) { alerts = append(alerts, s) }
+	run, _ := d.Tick(context.Background())
 	r := m.rec(t, "b")
-	if r["state"] != "failed" || r["stage"] != "asr" || !strings.Contains(r["error"].(string), "invalid data") || r["claim"] != nil {
+	rt, _ := r["retry"].(map[string]any)
+	if r["state"] != "processing" || r["claim"] != nil || r["stage"] != nil || rt["reason"] != "asr" || rt["job"] != "full" || rt["n"] != 1.0 ||
+		rt["at"] != t0.Add(10*time.Minute).Format(time.RFC3339) || !m.has("q.b") || run.Results[0].Outcome != "retry" || !run.Due.Equal(t0.Add(10*time.Minute)) {
+		t.Fatalf("record %v, run %+v", r, run)
+	}
+	if !l.has("rec.b: failed at asr: decode: invalid data found; try 1 of 3 at 2020-03-11T06:50:00Z") {
+		t.Fatalf("journal %q", l.lines)
+	}
+	for _, at := range []time.Duration{10 * time.Minute, 70 * time.Minute, 430 * time.Minute} {
+		*now = t0.Add(at)
+		d.Tick(context.Background())
+	}
+	r = m.rec(t, "b")
+	if r["state"] != "failed" || r["stage"] != "asr" || r["error"] != "decode: invalid data found (tried again 3 times)" || r["retry"] != nil || r["claim"] != nil || m.has("q.b") {
 		t.Fatalf("record %v", r)
 	}
-	if want := "<b>会议「t」（3月11日 13:40）没有处理完：停在「转写」这一步，不会自动重试。</b>\n要重跑：在会议页面打开这场会议，点 Retry。\n原因：「转写」这一步出错了。"; len(lines) != 1 || lines[0] != want {
-		t.Fatalf("notify %q", lines)
+	if n := strings.Count(strings.Join(f.calls, ","), "process b"); n != 4 {
+		t.Fatalf("%d processes: %q", n, f.calls)
 	}
-	if m.has("q.b") {
-		t.Fatal("q.b stays after failed")
+	if want := "<b>会议「t」（3月11日 13:40）没有处理完：停在「转写」这一步，已经自动重试了 3 次，都没成功，不再重试。</b>\n原因：「转写」这一步出错了。\n详情在 h 的 megameet-drain 日志里，找 <code>rec.b</code>。修好后在这场会议点 Retry 重跑。"; len(lines) != 0 || len(alerts) != 1 || alerts[0] != want {
+		t.Fatalf("notify %q alert %q", lines, alerts)
 	}
-	// A second tick does nothing: failed without an action is not claimable.
+	// A later tick does nothing: failed without an action is not claimable.
+	*now = now.Add(24 * time.Hour)
 	d.Tick(context.Background())
-	if len(lines) != 1 || len(f.calls) != 2 {
-		t.Fatalf("second tick: %q %q", lines, f.calls)
+	if len(alerts) != 1 || strings.Count(strings.Join(f.calls, ","), "process b") != 4 {
+		t.Fatalf("later tick: %q %q", alerts, f.calls)
 	}
 	// The page's retry re-queues it and clears nothing else; the drain runs it again.
 	r["action"] = "retry"
@@ -252,15 +271,39 @@ func TestStageFailureIsFailedWithOneLine(t *testing.T) {
 	m.put(t, "rec.b", r)
 	m.put(t, "q.b", map[string]string{"state": "failed"})
 	d.Tick(context.Background())
-	if r := m.rec(t, "b"); r["state"] != "ingested" || r["error"] != nil || r["action"] != nil || r["attempts"] != 2.0 {
+	if r := m.rec(t, "b"); r["state"] != "ingested" || r["error"] != nil || r["action"] != nil || r["attempts"] != 5.0 {
 		t.Fatalf("after retry %v", r)
+	}
+}
+
+// A failure that passes on its next try: the meeting reaches the wiki and
+// nothing is posted about the failure.
+func TestFailureThatPassesOnRetryPostsNothing(t *testing.T) {
+	m, f, l := newMem(), &fake{fail: map[string]error{"align": errors.New("feishu archive: connection reset")}}, &logs{}
+	uploaded(m, t, "y", nil)
+	d, now := clocked(m, f.stages(true), l)
+	var lines []string
+	d.Notify = func(s string) { lines = append(lines, s) }
+	d.Alert = func(s string) { lines = append(lines, "alert: "+s) }
+	d.Tick(context.Background())
+	if rt, _ := m.rec(t, "y")["retry"].(map[string]any); rt["reason"] != "align" || rt["job"] != "full" {
+		t.Fatalf("record %v", m.rec(t, "y"))
+	}
+	delete(f.fail, "align")
+	*now = t0.Add(10 * time.Minute)
+	d.Tick(context.Background())
+	r := m.rec(t, "y")
+	if r["state"] != "ingested" || r["retry"] != nil || r["wiki"] == nil || m.has("q.y") || len(lines) != 0 {
+		t.Fatalf("record %v, posts %q", r, lines)
 	}
 }
 
 func TestPullFailureNamesThePull(t *testing.T) {
 	m, f, l := newMem(), &fake{fail: map[string]error{"pull": errors.New("sha_mismatch: mic")}}, &logs{}
 	uploaded(m, t, "p", nil)
-	newDrain(m, f.stages(false), "h:1", l).Tick(context.Background())
+	d := newDrain(m, f.stages(false), "h:1", l)
+	d.Backoff = nil // fails at once
+	d.Tick(context.Background())
 	if r := m.rec(t, "p"); r["state"] != "failed" || r["stage"] != "pull" || r["error"] != "sha_mismatch: mic" {
 		t.Fatalf("record %v", r)
 	}
@@ -400,14 +443,14 @@ func TestAnnexFailureTriesAgainOnBackoff(t *testing.T) {
 	}
 }
 
-// After the third try again an annex failure fails the record and notifies
+// After the third try again an annex failure fails the record and alerts
 // once; the page's Retry then starts the backoff over.
 func TestAnnexFailureFailsOnceTheBackoffIsSpent(t *testing.T) {
 	m, f, l := newMem(), &fake{fail: map[string]error{"ingest": errAnnex}}, &logs{}
 	uploaded(m, t, "n", nil)
 	d, now := clocked(m, f.stages(true), l)
 	var lines []string
-	d.Notify = func(s string) { lines = append(lines, s) }
+	d.Alert = func(s string) { lines = append(lines, s) }
 	for i := 0; i < 4; i++ {
 		d.Tick(context.Background())
 		*now = now.Add(6 * time.Hour)
@@ -418,7 +461,7 @@ func TestAnnexFailureFailsOnceTheBackoffIsSpent(t *testing.T) {
 		!strings.Contains(r["error"].(string), "(tried again 3 times)") {
 		t.Fatalf("record %v, %d ingests", r, ingests)
 	}
-	if want := "<b>会议「t」（3月11日 13:40）没有处理完：停在「写进 wiki」这一步，不会自动重试。</b>\n要重跑：在会议页面打开这场会议，点 Retry。\n原因：录音没能备份到存储，已经自动重试了 3 次。"; len(lines) != 1 || lines[0] != want {
+	if want := "<b>会议「t」（3月11日 13:40）没有处理完：停在「写进 wiki」这一步，已经自动重试了 3 次，都没成功，不再重试。</b>\n原因：录音没能备份到存储。\n详情在 h 的 megameet-drain 日志里，找 <code>rec.n</code>。修好后在这场会议点 Retry 重跑。"; len(lines) != 1 || lines[0] != want {
 		t.Fatalf("notify %q", lines)
 	}
 	r["action"] = "retry"
@@ -459,16 +502,18 @@ func TestActionKeepsAPendingAnnexRetry(t *testing.T) {
 	}
 }
 
-// Another reason fails as before: two tries, failed, one line, no retry.
-func TestOtherIngestFailureIsNotTriedAgain(t *testing.T) {
-	m, f, l := newMem(), &fake{fail: map[string]error{"ingest": &IngestError{Reason: "budget", Err: errors.New("budget")}}}, &logs{}
+// Another reason is tried twice at once, then again on the Backoff like
+// any failure, with its own reason.
+func TestOtherIngestFailureTriesAgainOnBackoff(t *testing.T) {
+	m, f, l := newMem(), &fake{fail: map[string]error{"ingest": &IngestError{Reason: "gates", Err: errors.New("mrd check: rc 1")}}}, &logs{}
 	uploaded(m, t, "o", nil)
 	d, _ := clocked(m, f.stages(true), l)
 	var lines []string
 	d.Notify = func(s string) { lines = append(lines, s) }
 	d.Tick(context.Background())
 	r := m.rec(t, "o")
-	if strings.Count(strings.Join(f.calls, ","), "ingest o") != 2 || r["state"] != "failed" || r["retry"] != nil || m.has("q.o") || len(lines) != 1 {
+	rt, _ := r["retry"].(map[string]any)
+	if strings.Count(strings.Join(f.calls, ","), "ingest o") != 2 || r["state"] != "aligned" || rt["reason"] != "gates" || rt["job"] != "ingest" || !m.has("q.o") || len(lines) != 0 {
 		t.Fatalf("record %v, calls %q, notify %q", r, f.calls, lines)
 	}
 }
@@ -1004,5 +1049,42 @@ func TestFeishuSkipsLocalProcessWhenTranscriptPresent(t *testing.T) {
 	}
 	if r := m.rec(t, "fs1"); r["state"] != "ingested" {
 		t.Fatalf("fs1 state = %v", r["state"])
+	}
+}
+
+// A re-import of old meetings posts one summary at the end of the tick; a
+// meeting of today in the same tick is posted at once as before, and an old
+// meeting ingested alone gets its own post.
+func TestOldMeetingsIngestedInOneTickPostOneSummary(t *testing.T) {
+	m, f, l := newMem(), &fake{}, &logs{}
+	d := newDrain(m, Stages{}, "h:1", l)
+	var lines []string
+	d.Notify = func(s string) { lines = append(lines, s) }
+	st := f.stages(true)
+	ingest := st.Ingest
+	st.Ingest = func(ctx context.Context, id, dir string, rec map[string]any, replace bool) (Wiki, error) {
+		w, err := ingest(ctx, id, dir, rec, replace)
+		d.Ingested(rec, "line "+id, id == "old2")
+		return w, err
+	}
+	d.Stages = st
+	old := t0.Add(-60 * 24 * time.Hour)
+	for i := 1; i <= 5; i++ {
+		uploaded(m, t, fmt.Sprintf("old%d", i), map[string]any{"title": fmt.Sprintf("m%d", i), "started": old.Add(time.Duration(i) * time.Hour).Format(time.RFC3339)})
+	}
+	uploaded(m, t, "new", nil)
+	run, _ := d.Tick(context.Background())
+	if len(run.Results) != 6 {
+		t.Fatalf("run %+v", run)
+	}
+	if len(lines) != 2 || lines[0] != "line new" || !strings.HasPrefix(lines[1], "<b>5 场以前的会议重新写进了 wiki。</b>\n") ||
+		!strings.Contains(lines[1], "会议「m1」（1月11日 15:40）\n会议「m2」") || !strings.HasSuffix(lines[1], "其中 1 场有要你回答的问题，这次没有逐条发给你。") {
+		t.Fatalf("posts %q", lines)
+	}
+	lines = nil
+	uploaded(m, t, "old9", map[string]any{"started": old.Format(time.RFC3339)})
+	d.Tick(context.Background())
+	if len(lines) != 1 || lines[0] != "line old9" {
+		t.Fatalf("one old meeting: %q", lines)
 	}
 }

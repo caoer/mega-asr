@@ -59,8 +59,9 @@ func drainCmd(o app.LoadOpts, args []string) error {
 	}
 	defer closeStages()
 	notify := notifier(m.Drain.Notify, "megameet-drain（"+hostName()+"）")
+	var in *drain.Ingester
 	if m.Ingest.Auto {
-		in := &drain.Ingester{Command: m.Ingest.Command, Repos: m.Ingest.Repos, Runs: filepath.Join(m.Data, "ingest"), Notify: notify, Logf: log.Printf,
+		in = &drain.Ingester{Command: m.Ingest.Command, Repos: m.Ingest.Repos, Runs: filepath.Join(m.Data, "ingest"), Notify: notify, Logf: log.Printf,
 			Assets: m.Ingest.Assets, AssetsRemote: m.Ingest.AssetsRemote, AssetsAnnexRemote: m.Ingest.AssetsAnnexRemote}
 		if m.Ingest.Wiki != "" {
 			in.Wiki = filepath.Base(m.Ingest.Wiki)
@@ -82,6 +83,10 @@ func drainCmd(o app.LoadOpts, args []string) error {
 	}
 	d := drain.New(c, st, fmt.Sprintf("%s:%d", hostName(), os.Getpid()))
 	d.State, d.Notify, d.Logf, d.IngestSources, d.Max = drainState(m), notify, log.Printf, m.Ingest.Sources, *most
+	d.Alert = notifier(m.Drain.Alert, "megameet-drain（"+hostName()+"）")
+	if in != nil {
+		in.Ingested = d.Ingested
+	}
 	d.Concurrency = m.Drain.Concurrency
 	if m.Page.URL != "" && m.Page.Slug != "" {
 		d.Page = strings.TrimRight(m.Page.URL, "/") + "/a/" + m.Page.Slug

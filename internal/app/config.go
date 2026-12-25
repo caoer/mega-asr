@@ -532,7 +532,8 @@ type MeetingNamesConfig struct {
 // MeetingDrainConfig is the server's: how it reports a failed record and runs
 // concurrent jobs.
 type MeetingDrainConfig struct {
-	Notify      []string `toml:"notify"`      // a program the one-line failure report is appended to as its last argument (["ccc-telegram", "sendAsBot"]); empty logs only
+	Notify      []string `toml:"notify"`      // a program each post to the owner is appended to as its last argument (["ccc-telegram", "sendAsBot"]); empty logs only
+	Alert       []string `toml:"alert"`       // a program the post for a record that failed after its retries is appended to (["ccc-telegram", "sendAsBot", "--topic", "<alert topic>"]); empty sends it through notify
 	Concurrency int      `toml:"concurrency"` // records processed in parallel (default 2; CAS claim and the ingest's lock keep it safe)
 	StageAlert  Duration `toml:"stage_alert"` // alert once when a stage makes no progress for this long (default 20m; 0 disables)
 }
@@ -598,7 +599,7 @@ func Default() Config {
 			Ingest:  MeetingIngestConfig{Command: []string{}, Sources: []string{"mac", "room", "phone", "file"}, MinDuration: Duration(2 * time.Minute), AssetsRemote: "origin"},
 			Summary: MeetingSummaryConfig{Command: []string{}, Model: "claude-haiku-4-5", MaxChars: 40000},
 			Names:   MeetingNamesConfig{Command: []string{}, Effort: "medium", Concurrency: 4, WindowChars: 200},
-			Drain:   MeetingDrainConfig{Notify: []string{}, Concurrency: 2, StageAlert: Duration(20 * time.Minute)},
+			Drain:   MeetingDrainConfig{Notify: []string{}, Alert: []string{}, Concurrency: 2, StageAlert: Duration(20 * time.Minute)},
 		},
 		MicServer: MicServerConfig{Listen: ":7866", State: filepath.Join(stateHome(), "megavoice", "mic"), AdminGroup: "megavoice-mic"},
 		Remote:    RemoteConfig{Listen: ":7867", State: filepath.Join(stateHome(), "megavoice", "remote")},
