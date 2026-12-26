@@ -344,13 +344,12 @@ func (c *Controller) recoverText(base string) {
 		return
 	}
 	audioOf := "main"
-	keepLo, keepHi := 0, 0
-	if spliced, lo, hi, ok := c.recoverBackup(base, s); ok {
-		s, keepLo, keepHi, audioOf = spliced, lo, hi, "backup"
+	if spliced, ok := c.recoverBackup(base, s); ok {
+		s, audioOf = spliced, "backup"
 	}
 	t0 := time.Now()
 	t := &take{chunker: c.newChunker(), base: base, dir: filepath.Join(c.chunkDir(), name)}
-	c.cutKeep(t, s, true, keepLo, keepHi)
+	c.cut(t, s, true)
 	raw, failed := c.stitch(t)
 	os.RemoveAll(t.dir)
 	text := c.Post.Apply(raw)
@@ -376,10 +375,10 @@ func (c *Controller) recoverText(base string) {
 // dead and the backup holds a voice. Without a dead span the backup track
 // is removed, unless the take kept it (its input's record beside it, as
 // Controller.KeepBackup writes) and it holds audio.
-func (c *Controller) recoverBackup(base string, s []int16) ([]int16, int, int, bool) {
-	out, used, dead, keepLo, keepHi, err := c.withBackupKeep(base, s)
+func (c *Controller) recoverBackup(base string, s []int16) ([]int16, bool) {
+	out, used, dead, err := c.withBackup(base, s)
 	if err != nil {
-		return nil, 0, 0, false
+		return nil, false
 	}
 	if dead == 0 {
 		p := c.backupPath(base)
@@ -390,10 +389,10 @@ func (c *Controller) recoverBackup(base string, s []int16) ([]int16, int, int, b
 				log.Printf("session: recover: %v", err)
 			}
 		}
-		return nil, 0, 0, false
+		return nil, false
 	}
 	log.Printf("session: recover %s: main track dead in %d spans; %.2f s of the backup track in their place", filepath.Base(base), dead, float64(used)/audio.Rate)
-	return out, keepLo, keepHi, used > 0
+	return out, used > 0
 }
 
 // withBackup is the kept take's main track s with its backup track standing
@@ -403,14 +402,9 @@ func (c *Controller) recoverBackup(base string, s []int16) ([]int16, int, int, b
 // in which s delivered nothing; with no span, or an empty backup track, out
 // is s. err is the backup track's, when it cannot be read.
 func (c *Controller) withBackup(base string, s []int16) (out []int16, used, dead int, err error) {
-	out, used, dead, _, _, err = c.withBackupKeep(base, s)
-	return out, used, dead, err
-}
-
-func (c *Controller) withBackupKeep(base string, s []int16) (out []int16, used, dead, keepLo, keepHi int, err error) {
 	bk, err := audio.ReadWAV(c.backupPath(base))
 	if err != nil {
-		return s, 0, 0, 0, 0, err
+		return s, 0, 0, err
 	}
 	bt := false
 	if in, err := store.LoadInput(base); err == nil {
@@ -419,10 +413,10 @@ func (c *Controller) withBackupKeep(base string, s []int16) (out []int16, used, 
 	evs, _ := store.Read(base)
 	spans := deadSpans(s, bt, streamEnded(evs))
 	if len(spans) == 0 || len(bk) == 0 {
-		return s, 0, 0, 0, 0, nil
+		return s, 0, 0, nil
 	}
-	out, used, keepLo, keepHi, _ = spliceCoverage(s, bk, recoveredOffset(evs, len(s), len(bk)), spans)
-	return out, used, len(spans), keepLo, keepHi, nil
+	out, used = splice(s, bk, recoveredOffset(evs, len(s), len(bk)), spans)
+	return out, used, len(spans), nil
 }
 
 // streamEnded reports whether a take's record evs says its main stream

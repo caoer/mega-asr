@@ -4,119 +4,80 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/caoer/mega-asr/internal/audio"
 )
 
-func TestUnrecorded(t *testing.T) {
+func TestOpeningGap(t *testing.T) {
 	sec := time.Second
 	ms := time.Millisecond
-	iv := func(from, to time.Duration) interval { return interval{from, to} }
 	for _, c := range []struct {
-		name         string
-		window       interval
-		main, backup []interval
-		want         []interval
+		name      string
+		wired     bool
+		mainSil   bool
+		mainSound time.Duration
+		bkSound   time.Duration
+		want      time.Duration
 	}{
-		{
-			name:   "empty window",
-			window: iv(0, 0),
-			want:   nil,
-		},
-		{
-			name:   "fully covered by main",
-			window: iv(0, 5*sec),
-			main:   []interval{iv(0, 5*sec)},
-			want:   nil,
-		},
-		{
-			name:   "opening up to 1s is left out",
-			window: iv(0, 5*sec),
-			main:   []interval{iv(1*sec, 5*sec)},
-			want:   nil,
-		},
-		{
-			name:   "opening over 1s is kept",
-			window: iv(0, 5*sec),
-			main:   []interval{iv(1*sec+10*ms, 5*sec)},
-			want:   []interval{iv(0, 1*sec+10*ms)},
-		},
-		{
-			name:   "opening covered by backup within 1s",
-			window: iv(0, 5*sec),
-			main:   nil,
-			backup: []interval{iv(450*ms, 5*sec)},
-			want:   nil,
-		},
-		{
-			name:   "opening backup late over 1s",
-			window: iv(0, 5*sec),
-			main:   nil,
-			backup: []interval{iv(1300*ms, 5*sec)},
-			want:   []interval{iv(0, 1300*ms)},
-		},
-		{
-			name:   "short first word then dropout is not an opening (Finding 3)",
-			window: iv(0, 4*sec),
-			main:   []interval{iv(0, 200*ms), iv(2400*ms, 4*sec)},
-			backup: []interval{iv(1000*ms, 4*sec)},
-			want:   []interval{iv(200*ms, 1000*ms)},
-		},
-		{
-			name:   "interior under 0.5s is left out",
-			window: iv(0, 5*sec),
-			main:   []interval{iv(0, 2*sec), iv(2490*ms, 5*sec)},
-			want:   nil,
-		},
-		{
-			name:   "interior 0.5s or more is kept",
-			window: iv(0, 5*sec),
-			main:   []interval{iv(0, 2*sec), iv(2500*ms, 5*sec)},
-			want:   []interval{iv(2*sec, 2500*ms)},
-		},
-		{
-			name:   "tail end difference under 0.5s is left out",
-			window: iv(0, 5*sec),
-			backup: []interval{iv(0, 4560*ms)},
-			want:   nil,
-		},
-		{
-			name:   "tail missing 0.5s or more is kept",
-			window: iv(0, 5*sec),
-			backup: []interval{iv(0, 4500*ms)},
-			want:   []interval{iv(4500*ms, 5*sec)},
-		},
-		{
-			name:   "main and backup overlap and cover middle gap",
-			window: iv(0, 6*sec),
-			main:   []interval{iv(0, 2*sec), iv(4*sec, 6*sec)},
-			backup: []interval{iv(1500*ms, 4500*ms)},
-			want:   nil,
-		},
-		{
-			name:   "main absent and backup has middle gap (Finding 1)",
-			window: iv(0, 4500*ms),
-			main:   nil,
-			backup: []interval{iv(0, 1*sec), iv(3500*ms, 4500*ms)},
-			want:   []interval{iv(1*sec, 3500*ms)},
-		},
-		{
-			name:   "multiple gaps across window",
-			window: iv(0, 10*sec),
-			main:   []interval{iv(1500*ms, 3*sec), iv(6*sec, 8*sec)},
-			backup: []interval{iv(2500*ms, 4*sec)},
-			want:   []interval{iv(0, 1500*ms), iv(4*sec, 6*sec), iv(8*sec, 10*sec)},
-		},
-		{
-			name:   "intervals outside window are clamped",
-			window: iv(0, 3*sec),
-			main:   []interval{iv(-100*ms, 3500*ms)},
-			want:   nil,
-		},
+		{"quiet room start never held", true, false, 0, -1, 0},
+		{"quiet room start with late main never held", true, false, 3 * sec, -1, 0},
+		{"wired opening silence up to 1 s left out", true, true, sec, -1, 0},
+		{"wired opening silence over 1 s held", true, true, 1500 * ms, -1, 1500 * ms},
+		{"dead main, backup within 1 s left out", true, true, -1, 450 * ms, 0},
+		{"dead main, backup over 1 s held", true, true, -1, 3700 * ms, 3700 * ms},
+		{"main silent 2 s, backup live at 0.45 s left out", true, true, 2 * sec, 450 * ms, 0},
+		{"main silent 1.5 s, backup live at 2 s picks earlier", true, true, 1500 * ms, 2 * sec, 1500 * ms},
+		{"neither track heard returns 0", true, true, -1, -1, 0},
+		{"bluetooth never held", false, true, 3 * sec, -1, 0},
+		{"bluetooth dead main + late backup never held", false, true, -1, 3 * sec, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			got := unrecordedGaps(c.window, c.main, c.backup)
-			if !slices.Equal(got, c.want) {
-				t.Fatalf("unrecordedGaps(%v, %v, %v) = %v, want %v", c.window, c.main, c.backup, got, c.want)
+			if got := openingGap(c.wired, c.mainSil, c.mainSound, c.bkSound); got != c.want {
+				t.Fatalf("openingGap(%v, %v, %v, %v) = %v, want %v", c.wired, c.mainSil, c.mainSound, c.bkSound, got, c.want)
 			}
 		})
 	}
+}
+
+func TestOpenTrack(t *testing.T) {
+	sec := audio.Rate
+	t0 := time.Now()
+	t.Run("room noise from block 0 is not silent from start", func(t *testing.T) {
+		var o openTrack
+		o.add(noise(sec))
+		if o.silentFromStart() || o.firstSound(t0, t0) != 0 {
+			t.Fatalf("silentFromStart=%v firstSound=%v", o.silentFromStart(), o.firstSound(t0, t0))
+		}
+	})
+	t.Run("1.5 s zeros then live in 10 ms blocks", func(t *testing.T) {
+		var o openTrack
+		s := slices.Concat(make([]int16, sec*3/2), noise(sec))
+		for i := 0; i < len(s); i += audio.Block / 2 {
+			o.add(s[i:min(i+audio.Block/2, len(s))])
+		}
+		if !o.silentFromStart() || o.firstSound(t0, t0) != 1500*time.Millisecond {
+			t.Fatalf("silentFromStart=%v firstSound=%v", o.silentFromStart(), o.firstSound(t0, t0))
+		}
+	})
+	t.Run("1.5 s ±1 LSB digital silence then live", func(t *testing.T) {
+		var o openTrack
+		o.add(slices.Concat(digitalSilence(sec*3/2), tone(sec, 500)))
+		if !o.silentFromStart() || o.firstSound(t0, t0) != 1500*time.Millisecond {
+			t.Fatalf("silentFromStart=%v firstSound=%v", o.silentFromStart(), o.firstSound(t0, t0))
+		}
+	})
+	t.Run("sub-block zeros (<320 samples) is silent from start", func(t *testing.T) {
+		var o openTrack
+		o.add(make([]int16, audio.Block/2))
+		if !o.silentFromStart() || o.firstSound(t0, t0) >= 0 {
+			t.Fatalf("silentFromStart=%v firstSound=%v", o.silentFromStart(), o.firstSound(t0, t0))
+		}
+	})
+	t.Run("all zeros never has sound", func(t *testing.T) {
+		var o openTrack
+		o.add(make([]int16, 2*sec))
+		if !o.silentFromStart() || o.firstSound(t0, t0) >= 0 {
+			t.Fatalf("silentFromStart=%v firstSound=%v", o.silentFromStart(), o.firstSound(t0, t0))
+		}
+	})
 }

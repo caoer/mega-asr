@@ -580,7 +580,8 @@ The loop runs without megavoice and relies on five contracts with it. Each is a 
    followed by words the device recognised from the WAV), `input_changed` (`source`: the
    microphone the phone's take goes on with), `stop` (`kind`
    tap/enter/cancel/auto/stream_end/write_error/shutdown, `why`, `via` menu/ctl, `dur_s`), `capture_error` (`why`),
-   `gap` (`after_s`, `dur_s`: a stretch recorded on neither microphone), `send_on`, `text`
+   `lost` (`n`, `dur_s`: Core Audio input cycles or ring blocks dropped during the take),
+   `gap` (`after_s`, `dur_s`: a stretch at the start recorded on neither microphone), `send_on`, `text`
    (`engine`, `raw_chars`, `chars`, `failed_chunks`, `latency_ms`, `stream_err`, `sha256`, `audio`), `hold`
    (`why` cancelled/deliver_failed/asr_failed/refine_failed/interrupted/delivery_cut/empty/incomplete), `deliver` (`n`, `via`
    auto/hotkey/page/cli, `caller`, `target`, `ok`, `err`, `chars`, `submit`, `source`, `text`), `received`

@@ -928,7 +928,7 @@ func captureLog(t *testing.T) *logBuf {
 
 // 2 s of digital silence turns the notice on, a live block turns it off; it
 // is never a flash, and the take carries on and delivers. The record's
-// no_signal line says when it came on (the second 1.5 s block of zeros), the
+// no_signal line says when it came on (at 2 s of zeros), the
 // log when it went (the tone, after 4.5 s of zeros).
 func TestNoSignalLastsWhileSilent(t *testing.T) {
 	zeros := make([]int16, audio.Rate*3/2)
@@ -1106,10 +1106,7 @@ func TestSilenceNotDecoded(t *testing.T) {
 			}
 			r.take(t)
 			want, st := "", "empty/"
-			switch {
-			case c.chunks: // 2 s on no microphone
-				want, st = "telegram|"+c.text, "undelivered/incomplete"
-			case c.text != "":
+			if c.text != "" {
 				want, st = "telegram|"+c.text, "pasted/"
 			}
 			if r.del.got() != want || state(base) != st || r.asr.n() != c.calls {
@@ -2144,5 +2141,106 @@ func TestRecordWritesLostEventWithoutHolding(t *testing.T) {
 	}
 	if st := store.State(evs); st.State != "sent" {
 		t.Fatalf("state = %+v, want sent (lost must not hold take)", st)
+	}
+}
+
+func TestRecordSubMsLostPreservesDurS(t *testing.T) {
+	r := newRig(t, &fakeSource{n: audio.Rate}, "hello world")
+	r.c.NewSource = func() audio.Source {
+		return &lostSource{fakeSource: &fakeSource{n: audio.Rate}, skips: 1, dur: 400 * time.Microsecond}
+	}
+	r.c.Toggle()
+	r.c.Enter()
+	r.wait(t)
+	evs, err := store.Read(filepath.Join(r.dir, "20200417-104200"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lostEvs []store.Event
+	for _, e := range evs {
+		if e.Ev == "lost" {
+			lostEvs = append(lostEvs, e)
+		}
+	}
+	if len(lostEvs) != 1 || lostEvs[0].N != 1 || lostEvs[0].DurS <= 0 {
+		t.Fatalf("sub-ms lost events = %+v, want N=1 and DurS>0", lostEvs)
+	}
+}
+
+type chunkedSource struct {
+	samples   []int16
+	chunkSize int
+	stopCh    chan struct{}
+	once      sync.Once
+}
+
+func (s *chunkedSource) Start(context.Context) (<-chan []int16, error) {
+	s.stopCh = make(chan struct{})
+	out := make(chan []int16)
+	go func() {
+		defer close(out)
+		for i := 0; i < len(s.samples); i += s.chunkSize {
+			end := min(i+s.chunkSize, len(s.samples))
+			out <- s.samples[i:end]
+		}
+		<-s.stopCh
+	}()
+	return out, nil
+}
+func (s *chunkedSource) Stop()          { s.once.Do(func() { close(s.stopCh) }) }
+func (s *chunkedSource) Err() error     { return nil }
+func (s *chunkedSource) Device() string { return "chunked-mic" }
+
+// Regression for Round 3 P1 #1: a >=2.00 s silence dropout followed immediately
+// by speech must still trigger no_signal (and dead-span backup rescue) whether
+// delivered in 512-frame (10.67 ms), 2048-frame (42.67 ms, 20261129-171215), or
+// 2-4x coalesced drain slices (20261006-002312).
+func TestNoSignalNotHiddenByLargerOrCoalescedBlocks(t *testing.T) {
+	// 0.52 s speech + exactly 2.00 s (DeadAfter) zeros + 0.5 s speech.
+	// Align the dropout end to fall mid-slice on single 2048f and coalesced callbacks.
+	lead := audio.Rate/2 + audio.Block
+	zeros := int(audio.DeadAfter/audio.BlockDuration) * audio.Block // 32000 samples = 2.00 s
+	trail := audio.Rate / 2
+	pcm := make([]int16, lead+zeros+trail)
+	for i := 0; i < lead; i++ {
+		pcm[i] = 2000
+	}
+	for i := lead + zeros; i < len(pcm); i++ {
+		pcm[i] = 2000
+	}
+
+	for _, tc := range []struct {
+		name      string
+		chunkSize int
+	}{
+		{"512f_10.67ms", 171},
+		{"2048f_42.67ms", 683},
+		{"2x_coalesced_85.3ms", 1366},
+		{"4x_coalesced_170.7ms", 2731},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, &fakeSource{n: audio.Rate}, "ok")
+			r.c.NewSource = func() audio.Source {
+				return &chunkedSource{samples: pcm, chunkSize: tc.chunkSize}
+			}
+			r.c.Toggle()
+			time.Sleep(30 * time.Millisecond)
+			r.c.Enter()
+			r.wait(t)
+			evs, err := store.Read(filepath.Join(r.dir, "20200417-104200"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			sawNoSignal := false
+			for _, e := range evs {
+				if e.Ev == "no_signal" {
+					sawNoSignal = true
+					break
+				}
+			}
+			if !sawNoSignal {
+				t.Fatalf("%s: no_signal never fired for 2.00 s dropout (chunkSize=%d)", tc.name, tc.chunkSize)
+			}
+		})
 	}
 }

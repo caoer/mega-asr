@@ -56,6 +56,19 @@ func (i TakeInput) Bluetooth() bool {
 	return i.Source == "local" && (i.Transport == "blue" || i.Transport == "blea")
 }
 
+// Wired reports a local wired input on this Mac (neither Bluetooth, wireless,
+// virtual, nor an aggregate/remote source), matching inputDev.wired.
+func (i TakeInput) Wired() bool {
+	if i.Source != "local" {
+		return false
+	}
+	switch i.Transport {
+	case "blue", "blea", "airp", "ccwl", "virt", "grup", "fgrp":
+		return false
+	}
+	return true
+}
+
 // DeviceName is the input as a person names it: the device's name, the mic
 // server's, the ssh host's PCM, or the replayed file's.
 func (i TakeInput) DeviceName() string {

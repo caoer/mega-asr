@@ -33,9 +33,8 @@ type micState struct {
 
 	held       bool        // Start holds the device warm (see holdWarm); halt releases it
 	stopReq    atomic.Bool // Stop was called: a later failure is not the take's
-	stopping   atomic.Bool // the device is going down: micProc returns at once
+	stopping   atomic.Bool // set after devStop: late callbacks return at once
 	haltOnce   sync.Once
-	overruns   atomic.Int64
 	jumps      sampleJumpTracker
 	began      time.Time
 	firstBlock atomic.Int64
@@ -48,23 +47,31 @@ var (
 	micSeq   atomic.Uintptr
 )
 
+// registerMic assigns a generation-tagged client ID so a stale callback never
+// aliases a reused slot. Slot IDs set bit 0 and pack the 6-bit slot index in
+// bits 1..6; fallback sync.Map IDs leave bit 0 clear.
 func registerMic(m *Mic) {
-	m.id = micSeq.Add(1)
+	seq := micSeq.Add(1)
 	m.slot = -1
 	for i := range micSlots {
+		m.slot = i
+		m.id = (seq << 7) | uintptr(i<<1) | 1
 		if micSlots[i].CompareAndSwap(nil, m) {
-			m.slot = i
-			m.id = uintptr(i + 1)
 			return
 		}
 	}
-	m.id = uintptr(len(micSlots)) + micSeq.Add(1)
+	m.slot = -1
+	m.id = seq << 1
 	mics.Store(m.id, m)
 }
 
 func lookupMic(client uintptr) *Mic {
-	if client >= 1 && client <= uintptr(len(micSlots)) {
-		return micSlots[client-1].Load()
+	if client&1 == 1 {
+		slot := int((client >> 1) & 0x3f)
+		if m := micSlots[slot].Load(); m != nil && m.id == client {
+			return m
+		}
+		return nil
 	}
 	v, ok := mics.Load(client)
 	if !ok {
@@ -181,16 +188,30 @@ func (m *Mic) Start(ctx context.Context) (<-chan []int16, error) {
 	}
 	m.dev, m.note, m.sampleRate = d, note, math.Round(rate)
 	m.jumps.rate = rate
-	// Request a longer per-process Core Audio IO buffer (~43 ms, 2048 frames at
-	// 48 kHz) before registering the IOProc so Go runtime scheduling jitter under
+	// Request a per-process Core Audio IO buffer (~43 ms, 2048 frames at 48 kHz)
+	// before registering the IOProc so Go runtime/purego callback jitter under
 	// host CPU load fits inside one IO cycle without affecting other apps.
-	curBuf, _ := propU32(d.id, "fsiz", "inpt")
-	var minF, maxF uint32
-	if lo, hi, ok := propRange(d.id, "fsz#", "inpt"); ok {
-		minF, maxF = uint32(math.Ceil(lo)), uint32(math.Floor(hi))
+	scope := "inpt"
+	curBuf, ok := propU32(d.id, "fsiz", "inpt")
+	if !ok {
+		if g, gok := propU32(d.id, "fsiz", "glob"); gok {
+			curBuf, scope = g, "glob"
+		}
 	}
-	if wantBuf := micBufferFrames(rate, curBuf, minF, maxF); wantBuf > curBuf {
-		if st := setPropU32(d.id, "fsiz", "inpt", wantBuf); st != 0 {
+	var minF, maxF uint32
+	if lo, hi, rok := propRange(d.id, "fsz#", scope); rok {
+		minF, maxF = uint32(math.Ceil(lo)), uint32(math.Floor(hi))
+	} else if scope != "glob" {
+		if lo, hi, rok := propRange(d.id, "fsz#", "glob"); rok {
+			minF, maxF = uint32(math.Ceil(lo)), uint32(math.Floor(hi))
+		}
+	}
+	if wantBuf := micBufferFrames(rate, curBuf, minF, maxF); wantBuf > 0 && wantBuf != curBuf {
+		st := setPropU32(d.id, "fsiz", scope, wantBuf)
+		if st != 0 && scope != "glob" {
+			st = setPropU32(d.id, "fsiz", "glob", wantBuf)
+		}
+		if st != 0 {
 			log.Printf("mic: %s: set buffer frames %d->%d: %s", d.name, curBuf, wantBuf, statusText(st))
 		}
 	}
@@ -285,11 +306,13 @@ func (m *Mic) halt(err error) {
 	}
 	m.mu.Unlock()
 	m.haltOnce.Do(func() {
+		devStop(m.dev.id, m.proc) // returns once any in-flight micProc finishes its final block
 		m.stopping.Store(true)
-		devStop(m.dev.id, m.proc) // returns once the IO thread has left micProc
 		destroyIOProcID(m.dev.id, m.proc)
 		unregisterMic(m)
-		m.overruns.Store(m.ring.overruns.Load())
+		if ov := m.ring.overruns.Load(); ov > 0 {
+			log.Printf("mic: %s: ring overran %d blocks", m.dev.name, ov)
+		}
 		m.ring.close()
 		switch {
 		case !m.held:
@@ -449,10 +472,12 @@ func (m *Mic) Input() TakeInput {
 	}
 }
 
-// micProc runs on Core Audio's IO thread: it copies one mono block into the
-// lock-free ring buffer without allocating or taking locks. AudioBufferList:
-// uint32 mNumberBuffers, pad, then 16-byte AudioBuffers {uint32 mNumberChannels,
-// uint32 mDataByteSize, void *mData}, one per input stream.
+// micProc runs on Core Audio's IO thread via purego.NewCallback: its own Go
+// body avoids heap allocations and locks by copying one mono block into the
+// SPSC ring buffer (purego's trampoline still enters the Go runtime, which the
+// longer IO buffer absorbs). AudioBufferList: uint32 mNumberBuffers, pad, then
+// 16-byte AudioBuffers {uint32 mNumberChannels, uint32 mDataByteSize, void
+// *mData}, one per input stream.
 func micProc(dev uint32, now, inData unsafe.Pointer, inTime, outData, outTime unsafe.Pointer, client uintptr) int32 {
 	m := lookupMic(client)
 	if m == nil || m.stopping.Load() || inData == nil {
@@ -469,6 +494,7 @@ func micProc(dev uint32, now, inData unsafe.Pointer, inTime, outData, outTime un
 	} else {
 		bufs = make([]ioBuf, nb)
 	}
+	hasFrames := true
 	for i := range bufs {
 		b := unsafe.Add(inData, 8+i*16)
 		ch := int(*(*uint32)(b))
@@ -477,15 +503,27 @@ func micProc(dev uint32, now, inData unsafe.Pointer, inTime, outData, outTime un
 		if ch == 0 || data == nil {
 			return 0
 		}
+		if int(size/4) < ch {
+			hasFrames = false
+		}
 		bufs[i] = ioBuf{ch, unsafe.Slice((*float32)(data), size/4)}
 	}
-	frames := m.ring.writeMono(bufs, m.Channel)
+	if !hasFrames {
+		return 0
+	}
+	// Stamp firstBlock before writeMono publishes block 0 so consumers reading
+	// the first block see a non-zero FirstBlock().
+	since := max(1, int64(time.Since(m.began)))
+	m.firstBlock.CompareAndSwap(0, since)
+	frames, dropped := m.ring.writeMono(bufs, m.Channel)
 	if frames == 0 {
 		return 0
 	}
+	if dropped {
+		m.jumps.observeDropped(sampleTime(inTime), frames)
+		return 0
+	}
 	m.jumps.observe(sampleTime(inTime), frames)
-	since := max(1, int64(time.Since(m.began)))
-	m.firstBlock.CompareAndSwap(0, since)
 	m.lastBlock.Store(since)
 	return 0
 }

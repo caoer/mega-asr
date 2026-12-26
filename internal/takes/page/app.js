@@ -2432,8 +2432,7 @@
       return (e.ev === "text" && e.failed_chunks) ||
         e.ev === "capture_error" ||
         e.ev === "gap" ||
-        (e.ev === "hold" && e.why === "incomplete") ||
-        (e.ev === "stop" && (e.kind === "stream_end" || e.kind === "write_error" || e.kind === "auto"));
+        (e.ev === "hold" && e.why === "incomplete");
     });
     if (stop && stop.kind === "enter" && whole) return { label: "Telegram " + target(tg).full, code: "telegram" };
     return { label: tr("录音开始时 Mac 上的光标处", "the Mac's cursor as the take started"), code: "cursor" };
@@ -2641,8 +2640,9 @@
         if (!e.after_s) return tr("录音开头缺 " + (e.dur_s || 0).toFixed(1) + " 秒", "First " + (e.dur_s || 0).toFixed(1) + "s not recorded");
         return tr("录音缺 " + (e.dur_s || 0).toFixed(1) + " 秒（" + dur(Math.floor(e.after_s)) + " 处）", (e.dur_s || 0).toFixed(1) + "s not recorded (at " + dur(Math.floor(e.after_s)) + ")");
       case "lost": {
+        var n = e.n || 0;
         var sec = (e.dur_s || 0).toFixed(2);
-        return tr("麦克风漏送 " + (e.n || 0) + " 小段，共 " + sec + " 秒", "Mic left out " + (e.n || 0) + " pieces, " + sec + " s in all");
+        return tr("麦克风漏送 " + n + " 小段，共 " + sec + " 秒", "Mic left out " + n + (n === 1 ? " piece, " : " pieces, ") + sec + " s in all");
       }
       case "stop":
         return STOP[e.kind] || tr("结束", "Stopped");

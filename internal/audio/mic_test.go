@@ -2,6 +2,7 @@ package audio
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"testing"
 	"time"
@@ -314,35 +315,44 @@ func TestSampleJumpTracker(t *testing.T) {
 		t.Fatalf("after two jumps: got (%d, %v), want (2, 32ms)", n, d)
 	}
 
-	// Clock reset (negative jump) and huge jump (> MicStall+1s) are ignored.
+	// A real freeze longer than MicStall+1s (e.g. 3.5 s) is still counted as lost;
+	// only clock resets (negative) and implausibly huge jumps (> 60 s) are ignored.
+	tr.observe(4584+512+48000*3.5, 512)
+	if n, d := tr.lost(); n != 3 || d != 3532*time.Millisecond {
+		t.Fatalf("after 3.5s freeze: got (%d, %v), want (3, 3.532s)", n, d)
+	}
+
+	// Clock reset (negative jump) and huge jump (> 60 s) are ignored.
 	tr.observe(100, 512)
-	tr.observe(100+512+48000*10, 512)
-	if n, d := tr.lost(); n != 2 || d != 32*time.Millisecond {
-		t.Fatalf("after reset/huge jump: got (%d, %v), want (2, 32ms)", n, d)
+	tr.observe(100+512+48000*120, 512)
+	if n, d := tr.lost(); n != 3 || d != 3532*time.Millisecond {
+		t.Fatalf("after reset/huge jump: got (%d, %v), want (3, 3.532s)", n, d)
 	}
 
 	// Invalid timestamp mid-stream resets continuity instead of causing a false jump.
 	tr.observe(-1, 512)
 	tr.observe(999999, 512)
-	if n, d := tr.lost(); n != 2 || d != 32*time.Millisecond {
-		t.Fatalf("after invalid timestamp: got (%d, %v), want (2, 32ms)", n, d)
+	if n, d := tr.lost(); n != 3 || d != 3532*time.Millisecond {
+		t.Fatalf("after invalid timestamp: got (%d, %v), want (3, 3.532s)", n, d)
 	}
 }
 
 func TestMicBufferFrames(t *testing.T) {
 	for _, c := range []struct {
-		name               string
-		rate               float64
-		cur, minF, maxF    uint32
-		want               uint32
+		name            string
+		rate            float64
+		cur, minF, maxF uint32
+		want            uint32
 	}{
 		{"48k standard", 48000, 512, 15, 4096, 2048},
 		{"44.1k standard", 44100, 512, 15, 4096, 2048},
 		{"96k high rate", 96000, 512, 15, 4096, 4096},
-		{"16k bluetooth", 16000, 256, 16, 1024, 1024},
-		{"16k bluetooth capped at 512", 16000, 256, 16, 512, 512},
-		{"never shrink below cur", 48000, 4096, 15, 4096, 4096},
+		{"24k wideband", 24000, 256, 16, 4096, 1024},
+		{"16k bluetooth", 16000, 256, 16, 1024, 512},
+		{"8k bluetooth cvsd", 8000, 128, 16, 1024, 256},
+		{"48k to 16k rate drop shrinks oversized cur", 16000, 2048, 16, 4096, 512},
 		{"clamped to device max", 48000, 512, 15, 1024, 1024},
+		{"clamped to device min", 8000, 128, 512, 4096, 512},
 		{"no range reported", 48000, 512, 0, 0, 2048},
 	} {
 		if got := micBufferFrames(c.rate, c.cur, c.minF, c.maxF); got != c.want {
@@ -359,8 +369,8 @@ func TestMicRingMonoWrapAndZeroAllocs(t *testing.T) {
 	}
 	for ch := 0; ch <= 3; ch++ {
 		r := newMicRing(8)
-		if n := r.writeMono(bufs, ch); n != 2 {
-			t.Fatalf("ch %d: frames=%d, want 2", ch, n)
+		if n, dropped := r.writeMono(bufs, ch); n != 2 || dropped {
+			t.Fatalf("ch %d: frames=%d dropped=%v, want 2 false", ch, n, dropped)
 		}
 		got := r.drain()
 		want := monoOf(bufs, ch)
@@ -369,18 +379,34 @@ func TestMicRingMonoWrapAndZeroAllocs(t *testing.T) {
 		}
 	}
 
+	// Single-buffer stereo downmix (channel 0 averages L+R).
+	rs := newMicRing(8)
+	stereoBuf := []ioBuf{{ch: 2, s: []float32{0.2, 0.6, -0.5, 0.5, 1.0, 0.0}}}
+	if n, dropped := rs.writeMono(stereoBuf, 0); n != 3 || dropped {
+		t.Fatalf("stereo writeMono: frames=%d dropped=%v, want 3 false", n, dropped)
+	}
+	if got, want := rs.drain(), monoOf(stereoBuf, 0); !slices.Equal(got, want) {
+		t.Fatalf("stereo downmix: got=%v, want=%v", got, want)
+	}
+
 	// Wrap-around and overrun accounting.
 	r := newMicRing(8)
 	b6 := []ioBuf{{ch: 1, s: []float32{1, 2, 3, 4, 5, 6}}}
-	r.writeMono(b6, 0)
+	if n, dropped := r.writeMono(b6, 0); n != 6 || dropped {
+		t.Fatalf("first write: frames=%d dropped=%v", n, dropped)
+	}
 	if got := r.drain(); !slices.Equal(got, []float32{1, 2, 3, 4, 5, 6}) {
 		t.Fatalf("first drain: %v", got)
 	}
 	// Write 5 samples across the wrap boundary (indices 6,7,0,1,2).
 	b5 := []ioBuf{{ch: 1, s: []float32{7, 8, 9, 10, 11}}}
-	r.writeMono(b5, 0)
-	// Overflow attempt (5+4 > 8) records overrun and preserves unread samples.
-	r.writeMono([]ioBuf{{ch: 1, s: []float32{99, 99, 99, 99}}}, 0)
+	if n, dropped := r.writeMono(b5, 0); n != 5 || dropped {
+		t.Fatalf("wrap write: frames=%d dropped=%v", n, dropped)
+	}
+	// Overflow attempt (5+4 > 8) reports dropped, records overrun, and preserves unread samples.
+	if n, dropped := r.writeMono([]ioBuf{{ch: 1, s: []float32{99, 99, 99, 99}}}, 0); n != 4 || !dropped {
+		t.Fatalf("overflow write: frames=%d dropped=%v, want 4 true", n, dropped)
+	}
 	if r.overruns.Load() != 1 {
 		t.Fatalf("overruns=%d, want 1", r.overruns.Load())
 	}
@@ -397,5 +423,83 @@ func TestMicRingMonoWrapAndZeroAllocs(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Fatalf("writeMono allocated %.1f allocs/run, want 0", allocs)
+	}
+}
+
+func TestMicRingOverrunCountsAsLost(t *testing.T) {
+	r := newMicRing(8)
+	tr := sampleJumpTracker{rate: 48000}
+
+	// Block 1 fits (6 frames at sample 1000).
+	if frames, dropped := r.writeMono([]ioBuf{{ch: 1, s: make([]float32, 6)}}, 0); frames != 6 || dropped {
+		t.Fatalf("block 1: frames=%d dropped=%v", frames, dropped)
+	} else {
+		tr.observe(1000, frames)
+	}
+	// Block 2 overflows the 8-sample ring (4 frames at sample 1006 -> dropped).
+	frames, dropped := r.writeMono([]ioBuf{{ch: 1, s: make([]float32, 4)}}, 0)
+	if frames != 4 || !dropped {
+		t.Fatalf("block 2: frames=%d dropped=%v, want 4 true", frames, dropped)
+	}
+	tr.observeDropped(1006, frames)
+
+	// Block 3 after draining must NOT double-count block 2's 4 frames.
+	r.drain()
+	frames, dropped = r.writeMono([]ioBuf{{ch: 1, s: make([]float32, 4)}}, 0)
+	if frames != 4 || dropped {
+		t.Fatalf("block 3: frames=%d dropped=%v", frames, dropped)
+	}
+	tr.observe(1010, frames)
+
+	n, d := tr.lost()
+	wantDur := time.Duration(math.Round(4.0 / 48000.0 * float64(time.Second)))
+	if n != 1 || d != wantDur {
+		t.Fatalf("lost after ring overrun = (%d, %v), want (1, %v)", n, d, wantDur)
+	}
+}
+
+func TestMicRingConcurrentSPSCWrapAndClose(t *testing.T) {
+	r := newMicRing(256)
+	var got []float32
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			if b := r.drain(); len(b) > 0 {
+				got = append(got, b...)
+			}
+			if r.closed.Load() {
+				if b := r.drain(); len(b) > 0 {
+					got = append(got, b...)
+				}
+				return
+			}
+			time.Sleep(100 * time.Microsecond)
+		}
+	}()
+
+	var want []float32
+	seq := float32(1)
+	blockLens := []int{17, 31, 53, 7, 41, 29, 13}
+	for i := range 600 {
+		n := blockLens[i%len(blockLens)]
+		s := make([]float32, n)
+		for j := range s {
+			s[j] = seq
+			seq++
+		}
+		for {
+			_, dropped := r.writeMono([]ioBuf{{ch: 1, s: s}}, 0)
+			if !dropped {
+				want = append(want, s...)
+				break
+			}
+			time.Sleep(50 * time.Microsecond)
+		}
+	}
+	r.close()
+	<-done
+	if !slices.Equal(got, want) {
+		t.Fatalf("concurrent SPSC mismatch: got %d samples, want %d samples", len(got), len(want))
 	}
 }

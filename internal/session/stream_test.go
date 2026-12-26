@@ -496,7 +496,7 @@ func TestWriteErrorIsAHoleOutsideQueueTake(t *testing.T) {
 		}
 	})
 
-	t.Run("Mac take a WAV write error stopped holds a later Enter", func(t *testing.T) {
+	t.Run("Mac take with chunk primary keeps Enter on WAV write error", func(t *testing.T) {
 		src := &fakeSource{blocks: [][]int16{noise(audio.Rate)}}
 		r, _ := rig2020(t, src, "mac text from memory")
 		r.asr.block = make(chan struct{})
@@ -515,8 +515,8 @@ func TestWriteErrorIsAHoleOutsideQueueTake(t *testing.T) {
 		}
 		close(r.asr.block)
 		r.wait(t)
-		if got := r.del.got(); got != "telegram|mac text from memory" {
-			t.Fatalf("del got %q, want the text from memory pasted and the Enter held", got)
+		if got := r.del.got(); got != "telegram|mac text from memory;telegram|⏎" {
+			t.Fatalf("del got %q (Mac-own chunk primary from memory keeps Enter)", got)
 		}
 	})
 

@@ -333,8 +333,7 @@ type Controller struct {
 	// cancelled: the newest of the Mac's own takes to end was cancelled; a
 	// Return with no Mac take recording is then the app's. A take a phone
 	// streams neither sets nor clears it.
-	cancelled  bool
-	heldDrafts []heldDraft // incomplete takes pasted without Enter; guards queued Enters to the same input
+	cancelled bool
 
 	resending      map[string]bool // takes a resend is delivering, by base
 	retranscribing map[string]bool // takes a re-transcription is decoding, by base
@@ -421,8 +420,9 @@ type take struct {
 	unpressed bool
 	// first is when the main track's first block arrived, zero until then;
 	// the backup is lined up by it. Written and read by record's goroutine.
-	first time.Time
-	bt    bool // main input is Bluetooth (immutable)
+	first   time.Time
+	wired   bool          // local wired main input (immutable)
+	openGap time.Duration // wired start >1 s on neither track; set in record before finish
 	// fromBackup: the backup's audio is queued in place of the main track's
 	// dead spans; set on the take's own goroutine before finish.
 	fromBackup        bool
@@ -435,8 +435,6 @@ type take struct {
 	backupErr         error         // backup source/WAV error or premature stop
 	backupWhy         string        // single-line reason for backupErr
 	captureErr        error         // final capture result, including a failure discovered during Stop
-	wavReadErr        error         // WAV could not be read after a dead stretch was found
-	gaps              []interval    // stretches of the take recorded on neither microphone
 	// writeErr: the WAV's failed write, after which no block reached it; set
 	// on the take's own goroutine before finish.
 	writeErr error
@@ -471,7 +469,6 @@ type take struct {
 	backupDevice string    // View.BackupDevice
 	targetLabel  string    // View.Target, once capture is ready
 	send         bool      // press Enter after delivery
-	enterAt      time.Time // when Enter was pressed for this take
 	sealed       bool      // delivery has decided on send
 	delivering   bool
 	refining     bool   // the take waits on the model step's call (View.Refining)
@@ -673,7 +670,6 @@ func (c *Controller) SendFrom(via, id string) bool {
 		return false
 	}
 	c.rec.send = true
-	c.rec.enterAt = time.Now()
 	c.rec.via = via
 	c.stopLocked("enter", "")
 	return true
@@ -800,7 +796,6 @@ func (c *Controller) EnterWhy() (used bool, why string) {
 	if c.rec != nil {
 		if mayEnd(c.rec, "", false) {
 			c.rec.send = true
-			c.rec.enterAt = time.Now()
 			c.stopLocked("enter", "")
 			return true, ""
 		}
@@ -822,7 +817,6 @@ func (c *Controller) EnterWhy() (used bool, why string) {
 		}
 		if !t.send {
 			t.send = true
-			t.enterAt = time.Now()
 			log.Printf("session: Enter while %s — %s will send", c.state, filepath.Base(t.base))
 			c.note(t, store.Event{Ev: "send_on"})
 			c.updateLocked()
@@ -1226,10 +1220,10 @@ func (c *Controller) startWithLocked(trigger string, tapAt time.Time, src audio.
 		c.UI.Alert(MsgSaveFailed())
 		return fmt.Errorf("%s: %w", MsgSaveFailed(), err)
 	}
-	bt, device, deviceNote := false, "", ""
+	bt, wired, device, deviceNote := false, true, "", ""
 	if d, ok := src.(audio.Described); ok {
 		in := d.Input()
-		bt, device, deviceNote = in.Bluetooth(), in.DeviceName(), in.Note
+		bt, wired, device, deviceNote = in.Bluetooth(), in.Wired(), in.DeviceName(), in.Note
 		if err := c.Store.SaveInput(file.Base(), in); err != nil {
 			log.Printf("session: %s.input.json: %v", file.Base(), err)
 		}
@@ -1247,7 +1241,7 @@ func (c *Controller) startWithLocked(trigger string, tapAt time.Time, src audio.
 		dir:        filepath.Join(c.chunkDir(), filepath.Base(file.Base())),
 		turn:       c.last,
 		next:       make(chan struct{}),
-		bt:         bt,
+		wired:      wired,
 		warming:    bt,
 		device:     device,
 		deviceNote: deviceNote,
@@ -1469,93 +1463,11 @@ func MsgBackupGap(main, backup string, missing time.Duration) string {
 	}
 }
 
-// msgGap says how much of a take is on no microphone, and where: the text
-// lacks what he said there.
-func msgGap(gaps []interval) string {
-	if len(gaps) == 0 {
-		return ""
-	}
-	var total time.Duration
-	for _, g := range gaps {
-		total += max(g.to-g.from, 0)
-	}
-	sec := total.Seconds()
-	from := gaps[0].from
-	at := fmt.Sprintf("%d:%02d", int(from.Minutes()), int(from.Seconds())%60)
-	switch {
-	case len(gaps) > 1:
-		return l10n.F("录音缺 %.1f 秒（%d 处，%s 起）", "%.1fs not recorded (%d places, from %s)", sec, len(gaps), at)
-	case from == 0:
-		return l10n.F("录音开头缺 %.1f 秒", "First %.1fs not recorded", sec)
-	default:
-		return l10n.F("录音缺 %.1f 秒（%s 处）", "%.1fs not recorded (at %s)", sec, at)
-	}
+func msgOpeningGap(d time.Duration) string {
+	return l10n.F("录音开头缺 %.1f 秒", "First %.1fs not recorded", d.Seconds())
 }
 
-// msgNotSent is what became of a take whose text lacks something: it is in the
-// input, and its Enter, when he pressed one, was not.
 func msgNotSent() string { return l10n.T(" · 已粘贴未发送", " · pasted, not sent") }
-
-type heldDraft struct {
-	target  Target
-	alertAt time.Time
-}
-
-func sameInput(a, b Target) bool {
-	if a == nil || b == nil {
-		return false
-	}
-	sa, sb := StoreTarget(a), StoreTarget(b)
-	if sa != nil && sb != nil {
-		if sa.Kind != sb.Kind {
-			return false
-		}
-		switch sa.Kind {
-		case "herdr":
-			return sa.Pane != "" && sa.Pane == sb.Pane && sa.Workspace == sb.Workspace
-		case "telegram":
-			if sa.Chat != nil && sb.Chat != nil {
-				return sa.Chat.Name == sb.Chat.Name
-			}
-			return sa.Title == sb.Title && sa.App == sb.App
-		case "app":
-			if sa.PID != sb.PID || sa.BundleID != sb.BundleID || sa.Title != sb.Title {
-				return false
-			}
-			if (sa.Chat == nil) != (sb.Chat == nil) {
-				return false
-			}
-			return sa.Chat == nil || (sa.Chat.App == sb.Chat.App && sa.Chat.Name == sb.Chat.Name)
-		}
-	}
-	return a.String() != "" && a.String() == b.String()
-}
-
-func (c *Controller) noteHeldDraftLocked(target Target, alertAt time.Time) {
-	cutoff := alertAt.Add(-10 * time.Minute)
-	c.heldDrafts = slices.DeleteFunc(c.heldDrafts, func(h heldDraft) bool {
-		return h.alertAt.Before(cutoff) || sameInput(h.target, target)
-	})
-	c.heldDrafts = append(c.heldDrafts, heldDraft{target: target, alertAt: alertAt})
-}
-
-func (c *Controller) hasEarlierHeldDraftLocked(target Target, enterAt time.Time) bool {
-	if enterAt.IsZero() {
-		return false
-	}
-	for _, h := range c.heldDrafts {
-		if sameInput(h.target, target) && !enterAt.After(h.alertAt) {
-			return true
-		}
-	}
-	return false
-}
-
-func (c *Controller) clearHeldDraftLocked(target Target) {
-	c.heldDrafts = slices.DeleteFunc(c.heldDrafts, func(h heldDraft) bool {
-		return sameInput(h.target, target)
-	})
-}
 
 func withNote(msg, note string) string {
 	if note == "" {
@@ -1670,11 +1582,10 @@ func (c *Controller) record(r *take, ch <-chan []int16) int {
 	from := audio.EdgeStart // the next chunk's first edge
 	var werr error
 	var mon audio.Monitor
+	var mainOpen openTrack
 	var dead []span           // where the main track delivered nothing, for the backup
 	noSignal := false         // View.NoSignal
 	hadNoSignal := false      // whether no_signal fired at any point in this take
-	openSilentDone := false   // true once a live block ends any opening silence
-	openSilentSamples := 0    // leading samples under audio.DeadLevel from block 0
 	var hearing audio.Hearing // whether the main track was heard
 	var opening audio.Opening // an unpressed take's first SpeechWindow
 	judged := !r.unpressed
@@ -1683,9 +1594,10 @@ func (c *Controller) record(r *take, ch <-chan []int16) int {
 	c.mu.Unlock()
 	for s := range ch {
 		if r.first.IsZero() && len(s) > 0 {
-			r.first = sourceFirstBlock(r.src, time.Now())
+			r.first = time.Now()
 		}
 		r.levels.Add(s)
+		mainOpen.add(s)
 		if warming && slices.ContainsFunc(s, func(v int16) bool { return v != 0 }) {
 			warming = false
 			log.Printf("session: %s: mic live after %.2f s", filepath.Base(r.base), float64(total)/audio.Rate)
@@ -1699,30 +1611,21 @@ func (c *Controller) record(r *take, ch <-chan []int16) int {
 			c.mu.Unlock()
 		}
 		deadAfter := audio.DeadAfter
-		if r.bt {
+		if warming {
 			deadAfter = audio.BluetoothWarmup
 		}
 		for pos := 0; pos < len(s); {
 			n := min(audio.Block-(total+pos)%audio.Block, len(s)-pos)
 			chunk := s[pos : pos+n]
-			prevJudged := (total + pos) / audio.Block
 			mon.Add(chunk)
 			hearing.Add(chunk)
 			silent := mon.Silent()
-			judgedBlocks := (total + pos + n) / audio.Block
-			if !openSilentDone && judgedBlocks > prevJudged {
-				silentBlocks := int(silent / audio.BlockDuration)
-				if silentBlocks == judgedBlocks {
-					openSilentSamples = judgedBlocks * audio.Block
-				} else {
-					openSilentDone = true
-				}
-			}
 			if on := silent >= deadAfter; on != noSignal {
 				noSignal = on
 				if on {
 					hadNoSignal = true
-					dead = openSpan(dead, (judgedBlocks-int(silent/audio.BlockDuration))*audio.Block)
+					judged := (total + pos + n) / audio.Block // blocks the monitor has judged
+					dead = openSpan(dead, (judged-int(silent/audio.BlockDuration))*audio.Block)
 					log.Printf("session: %s: %s", filepath.Base(r.base), MsgNoSignal())
 					c.note(r, store.Event{Ev: "no_signal", AfterS: seconds(samplesDuration(total + pos + n))})
 				} else {
@@ -1817,33 +1720,30 @@ func (c *Controller) record(r *take, ch <-chan []int16) int {
 	}
 	if l, ok := r.src.(interface{ Lost() (int, time.Duration) }); ok {
 		if n, d := l.Lost(); n > 0 {
-			c.note(r, store.Event{Ev: "lost", N: n, DurS: seconds(d)})
+			durS := seconds(d)
+			if d > 0 && durS == 0 {
+				durS = 0.001
+			}
+			c.note(r, store.Event{Ev: "lost", N: n, DurS: durS})
 			log.Printf("session: %s: mic lost %d skips, %.3f s", filepath.Base(r.base), n, d.Seconds())
 		}
 	}
 	r.backup.stop()
 	heard := hearing.Heard()
-	dead = endSpans(dead, total, heard, cut || r.captureErr != nil)
-	lateFirst := !r.first.IsZero() && r.first.Sub(r.recAt) >= lateFirstMin
-	openSil := !r.bt && openSilentSamples > 0
-	if (openSil && samplesDuration(openSilentSamples) >= lateFirstMin) || lateFirst {
-		if len(dead) == 0 || dead[0].from > 0 {
-			to := 0
-			if openSil {
-				to = openSilentSamples
-			}
-			dead = append([]span{{from: 0, to: to}}, dead...)
+	spans := endSpans(dead, total, heard, cut || r.captureErr != nil)
+	rescued := c.takeBackup(r, total, spans, heard, hadNoSignal)
+	if r.sink == nil {
+		bkSound := time.Duration(-1)
+		if rescued && len(spans) > 0 && spans[0].from == 0 {
+			bkSound = r.backup.firstSound(r.recAt)
 		}
+		mainSil, mainSound := mainOpen.silentFromStart(), mainOpen.firstSound(r.first, r.recAt)
+		if !heard {
+			mainSil, mainSound = true, -1
+		}
+		r.openGap = openingGap(r.wired, mainSil, mainSound, bkSound)
 	}
-	c.mu.Lock()
-	wall := max(r.stopAt.Sub(r.recAt), 0)
-	c.mu.Unlock()
-	mainEnd := samplesDuration(total)
-	if !r.first.IsZero() {
-		mainEnd += r.first.Sub(r.recAt)
-	}
-	needCheck := r.sink == nil && (len(dead) > 0 || openSil || lateFirst || wall-mainEnd >= otherGapMin)
-	if c.takeBackup(r, total, dead, heard, hadNoSignal, needCheck) {
+	if rescued {
 		return total
 	}
 	switch {
@@ -1881,26 +1781,6 @@ func (c *Controller) finish(r *take, total int) {
 		if kind != "stream_end" && kind != "write_error" {
 			why = ""
 		}
-	}
-	if r.sink == nil {
-		for _, g := range r.gaps {
-			c.Record(r.base, store.Event{Ev: "gap", AfterS: seconds(g.from), DurS: seconds(g.to - g.from)})
-		}
-	}
-	// lacks is what the text cannot hold, for the overlay: a stretch no
-	// microphone recorded, an input that failed, or an unreadable WAV after a
-	// dead stretch.
-	lacks, detail := "", ""
-	switch {
-	case len(r.gaps) > 0:
-		lacks = msgGap(r.gaps)
-		if captureErr != nil {
-			detail = captureErr.Error()
-		}
-	case captureErr != nil:
-		lacks, detail = l10n.T("录音不完整", "Recording incomplete"), captureErr.Error()
-	case r.wavReadErr != nil:
-		lacks, detail = l10n.T("录音不完整", "Recording incomplete"), r.wavReadErr.Error()
 	}
 	if r.tee != nil {
 		wav := r.base + ".wav"
@@ -2015,13 +1895,16 @@ func (c *Controller) finish(r *take, total int) {
 	c.mu.Lock()
 	cancelled = r.cancelled
 	c.mu.Unlock()
+	if r.openGap > 0 && !cancelled && text != "" {
+		c.Record(r.base, store.Event{Ev: "gap", AfterS: 0, DurS: seconds(r.openGap)})
+	}
 	// endTarget is where the take goes: the recording's stop chooses the
 	// destination. Enter during processing can only add Enter after an
 	// already chosen paste.
 	endTarget := func() Target {
 		target := r.target.get()
 		if et, ok := target.(EndTarget); ok {
-			target = et.ForEnd(r.kind == "enter" && failed == 0 && lacks == "")
+			target = et.ForEnd(r.kind == "enter" && failed == 0 && captureErr == nil && r.openGap == 0)
 		}
 		return target
 	}
@@ -2110,7 +1993,15 @@ func (c *Controller) finish(r *take, total int) {
 		return
 	case text == "" && failed > 0:
 		c.Record(r.base, store.Event{Ev: "hold", Why: "asr_failed"})
-		c.UI.Alert(MsgASRFailed())
+		if kind == "write_error" && r.sink == nil {
+			msg := why
+			if msg == "" {
+				msg = MsgSaveFailed()
+			}
+			c.UI.Alert(withNote(l10n.T("识别失败", "Transcription failed"), msg))
+		} else {
+			c.UI.Alert(MsgASRFailed())
+		}
 		return
 	case text == "":
 		c.Record(r.base, store.Event{Ev: "hold", Why: "empty"})
@@ -2177,40 +2068,21 @@ func (c *Controller) finish(r *take, total int) {
 	log.Printf("session: delivered to %s", target)
 	var serr error
 	send := c.seal(r)
-	// A take that stopped by itself lacks what he said until his Enter.
-	stopped := send && (kind == "stream_end" || kind == "write_error" || kind == "auto") && r.sink == nil
-	draftHeld := false
-	if send && failed == 0 && lacks == "" && !stopped && r.sink == nil {
-		c.mu.Lock()
-		enterAt := r.enterAt
-		draftHeld = c.hasEarlierHeldDraftLocked(target, enterAt)
-		c.mu.Unlock()
-	}
-	if send && failed == 0 && lacks == "" && !stopped && !draftHeld {
+	openHeld := send && r.openGap > 0 && failed == 0 && captureErr == nil
+	if send && failed == 0 && captureErr == nil && r.openGap == 0 {
 		de.Submit = "ok"
 		if serr = deliverer.Submit(target); serr != nil {
 			log.Printf("session: Enter to %s: %v", target, serr)
 			de.Submit, de.Err = "err", serr.Error()
 		} else {
 			log.Printf("session: sent (Enter) in %s", target)
-			if r.sink == nil {
-				c.mu.Lock()
-				c.clearHeldDraftLocked(target)
-				c.mu.Unlock()
-			}
 		}
 	}
 	c.Record(r.base, de)
-	heldIncomplete := lacks != "" || stopped || draftHeld
 	if errors.Is(serr, ErrUnconfirmedPaste) {
 		c.Record(r.base, store.Event{Ev: "hold", Why: "delivery_cut"})
-	} else if heldIncomplete {
+	} else if captureErr != nil || openHeld {
 		c.Record(r.base, store.Event{Ev: "hold", Why: "incomplete"})
-	}
-	if r.sink == nil && (heldIncomplete || failed > 0) {
-		c.mu.Lock()
-		c.noteHeldDraftLocked(target, time.Now())
-		c.mu.Unlock()
 	}
 	if r.sink == nil {
 		c.readBack(r.base, de.N, target, out)
@@ -2224,43 +2096,24 @@ func (c *Controller) finish(r *take, total int) {
 		c.UI.Alert(msgUnconfirmedSend())
 	case serr != nil:
 		c.UI.Alert(MsgNotSent() + serr.Error())
-	case lacks != "":
-		c.UI.Alert(withNote(withNote(lacks+msgNotSent(), detail), note))
-	case failed > 0 && kind == "write_error" && r.sink == nil:
+	case captureErr != nil:
+		c.UI.Alert(l10n.T("录音不完整 · 已粘贴未发送 · ", "Recording incomplete · pasted, not sent · ") + captureErr.Error())
+	case failed > 0 && (kind == "write_error" || r.writeErr != nil) && r.sink == nil:
 		msg := why
 		if msg == "" {
 			msg = MsgSaveFailed()
-		}
-		if stopped {
-			msg += msgNotSent()
 		}
 		c.UI.Alert(withNote(withNote(MsgIncomplete(), msg), note))
-	case failed > 0:
-		c.UI.Alert(MsgIncomplete())
-	case stopped && kind == "stream_end" && fromBackup:
-		c.UI.Alert(withNote(MsgStreamEndBackup(mainDev, bkDev, backupWhole)+msgNotSent(), note))
-	case stopped && kind == "auto":
-		c.UI.Alert(withNote(l10n.T("录音已自动停止", "Recording stopped automatically")+msgNotSent(), note))
-	case stopped && kind == "write_error":
-		msg := why
-		if msg == "" {
-			msg = MsgSaveFailed()
-		}
-		c.UI.Alert(withNote(msg+msgNotSent(), note))
-	case stopped:
-		msg := why
-		if msg == "" {
-			msg = MsgStreamCut()
-		}
-		c.UI.Alert(withNote(msg+msgNotSent(), note))
-	case draftHeld:
-		c.UI.Alert(withNote(l10n.T("上一条录音不完整", "Previous recording incomplete")+msgNotSent(), note))
 	case kind == "write_error":
 		msg := why
 		if msg == "" {
 			msg = MsgSaveFailed()
 		}
 		c.UI.Alert(msg)
+	case failed > 0:
+		c.UI.Alert(MsgIncomplete())
+	case openHeld:
+		c.UI.Alert(withNote(msgOpeningGap(r.openGap)+msgNotSent(), note))
 	case fromBackup && r.backupCutShort:
 		c.UI.Alert(withNote(MsgBackupGap(mainDev, bkDev, r.backupMissing), note))
 	case fromBackup && kind == "stream_end" && r.sink == nil:
@@ -2757,24 +2610,8 @@ func (c *Controller) Wait() { c.wg.Wait() }
 // cut queues a kept take's samples as recording would have: whole and
 // trimmed within WholeMax, else in chunks at the chunker's cuts.
 func (c *Controller) cut(t *take, s []int16, bg bool) {
-	c.cutKeep(t, s, bg, 0, 0)
-}
-
-// cutKeep is cut while ensuring whole-take trimming preserves [keepLo, keepHi)
-// (samples taken from the backup track).
-func (c *Controller) cutKeep(t *take, s []int16, bg bool, keepLo, keepHi int) {
 	if Whole(len(s), c.WholeMax) {
 		lo, hi := audio.TrimBounds(s)
-		if keepLo < keepHi {
-			keepLo = max(0, keepLo)
-			keepHi = min(len(s), keepHi)
-			if lo >= hi {
-				lo, hi = keepLo, keepHi
-			} else {
-				lo = min(lo, keepLo)
-				hi = max(hi, keepHi)
-			}
-		}
 		c.queue(t, s[lo:hi], lo, bg, audio.EdgeWhole, audio.EdgeWhole)
 		return
 	}

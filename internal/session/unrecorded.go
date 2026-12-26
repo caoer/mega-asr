@@ -1,86 +1,70 @@
 package session
 
 import (
-	"slices"
 	"time"
+
+	"github.com/caoer/mega-asr/internal/audio"
 )
 
-// interval is a half-open stretch [from, to) relative to when the take's main
-// input returned from Start (0 is that moment).
-type interval struct {
-	from, to time.Duration
+const openingGapMax = time.Second
+
+// openingGap reports how long a wired take's start was recorded on neither
+// microphone, or 0 when it is within openingGapMax (1 s), when main was not
+// digitally silent from its first sample (a quiet room is recorded and never
+// held), or on Bluetooth (warm-up and noise-gate pauses are never held).
+// mainSound and backupSound are the times from input Start to each track's
+// first block above audio.DeadLevel (< 0 when a track never had sound).
+func openingGap(wired, mainSilentFromStart bool, mainSound, backupSound time.Duration) time.Duration {
+	if !wired || !mainSilentFromStart {
+		return 0
+	}
+	first := time.Duration(-1)
+	for _, t := range [2]time.Duration{mainSound, backupSound} {
+		if t >= 0 && (first < 0 || t < first) {
+			first = t
+		}
+	}
+	if first <= openingGapMax {
+		return 0
+	}
+	return first
 }
 
-const (
-	openingGapMax = time.Second            // up to 1 s at the start is left out
-	otherGapMin   = 500 * time.Millisecond // under 0.5 s elsewhere is left out
-)
+// openTrack records whether a stream began with digital silence
+// (<= audio.DeadLevel from block 0) and how long that silence lasted before
+// the first live block. After the first live block, add is a no-op.
+type openTrack struct {
+	mon     audio.Monitor
+	samples int
+	silent  int  // leading full blocks <= audio.DeadLevel
+	done    bool // true once a full block above audio.DeadLevel arrived
+}
 
-// unrecordedGaps returns the stretches of window that lie in neither main nor
-// backup, leaving out up to 1 s at the start (every input takes a moment to
-// open) and under 0.5 s elsewhere (the two tracks' ends differ by up to 0.44 s
-// in 99 of 100 takes).
-func unrecordedGaps(window interval, main, backup []interval) []interval {
-	if window.to <= window.from {
-		return nil
+func (o *openTrack) add(s []int16) {
+	if o.done {
+		return
 	}
-	covered := make([]interval, 0, len(main)+len(backup))
-	for _, list := range [2][]interval{main, backup} {
-		for _, iv := range list {
-			lo := max(iv.from, window.from)
-			hi := min(iv.to, window.to)
-			if lo < hi {
-				covered = append(covered, interval{from: lo, to: hi})
+	for pos := 0; pos < len(s) && !o.done; {
+		n := min(audio.Block-o.samples%audio.Block, len(s)-pos)
+		prev := o.samples / audio.Block
+		o.mon.Add(s[pos : pos+n])
+		o.samples += n
+		if cur := o.samples / audio.Block; cur > prev {
+			if o.mon.Silent() > 0 {
+				o.silent = cur
+			} else {
+				o.done = true
 			}
 		}
+		pos += n
 	}
-	slices.SortFunc(covered, func(a, b interval) int {
-		if a.from != b.from {
-			if a.from < b.from {
-				return -1
-			}
-			return 1
-		}
-		if a.to < b.to {
-			return -1
-		}
-		if a.to > b.to {
-			return 1
-		}
-		return 0
-	})
-	var merged []interval
-	for _, iv := range covered {
-		if n := len(merged); n > 0 && iv.from <= merged[n-1].to {
-			if iv.to > merged[n-1].to {
-				merged[n-1].to = iv.to
-			}
-			continue
-		}
-		merged = append(merged, iv)
+}
+
+func (o *openTrack) silentFromStart() bool { return o.silent > 0 || !o.done }
+
+func (o *openTrack) firstSound(first, recAt time.Time) time.Duration {
+	if !o.done {
+		return -1
 	}
-	var gaps []interval
-	add := func(from, to time.Duration) {
-		dur := to - from
-		if from == window.from {
-			if dur > openingGapMax {
-				gaps = append(gaps, interval{from: from, to: to})
-			}
-			return
-		}
-		if dur >= otherGapMin {
-			gaps = append(gaps, interval{from: from, to: to})
-		}
-	}
-	cur := window.from
-	for _, iv := range merged {
-		if iv.from > cur {
-			add(cur, iv.from)
-		}
-		cur = iv.to
-	}
-	if cur < window.to {
-		add(cur, window.to)
-	}
-	return gaps
+	return max(first.Sub(recAt), 0) + time.Duration(o.silent)*audio.BlockDuration
 }

@@ -668,7 +668,7 @@ func TestSpliceCoverageRequiresEveryDeadSpan(t *testing.T) {
 		{"silent span", slices.Concat(speech(sec, 2000), make([]int16, sec)), 0, []span{{0, sec}, {sec, 2 * sec}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, _, _, complete := spliceCoverage(main, tc.bk, tc.off, tc.dead)
+			_, _, complete := spliceCoverage(main, tc.bk, tc.off, tc.dead)
 			if complete != tc.complete {
 				t.Fatalf("complete=%v want=%v", complete, tc.complete)
 			}
@@ -972,9 +972,10 @@ type errLiveSource struct {
 func (e errLiveSource) Err() error { return e.err }
 
 // When the main microphone delivers only silence (no capture error) and the
-// backup dies midway, what follows is on neither track: the text is pasted,
-// its Enter held, and the alert says how much is missing, never a clean switch.
-func TestBackupLostMidwayHoldsTheEnter(t *testing.T) {
+// backup dies midway, Enter follows the pre-existing send rule (captureErr is
+// nil) while the overlay alerts truthfully that audio is missing and the
+// backup was lost — without saying "not sent" or claiming a clean switch.
+func TestBackupLostMidwayAlertsMissingWithoutChangingSend(t *testing.T) {
 	rx := audio.TakeInput{Source: "local", Name: "Rx", UID: "rx-uid", Transport: "usb"}
 	sd := audio.TakeInput{Source: "local", Name: "Studio", UID: "sd-uid", Transport: "usb"}
 	main := newLive()
@@ -1014,8 +1015,17 @@ func TestBackupLostMidwayHoldsTheEnter(t *testing.T) {
 	r.c.Enter()
 	r.wait(t)
 
-	wantHeld(t, r, base, "backup", "录音缺 ")
-	if ui := r.ui.String(); strings.Contains(ui, MsgBackupUsed(rx.Name, sd.Name)) {
+	if got := r.del.got(); got != "telegram|backup;telegram|⏎" {
+		t.Fatalf("delivered = %q, want pre-existing send rule preserved", got)
+	}
+	if st := state(base); st != "sent/" {
+		t.Fatalf("state = %s, want sent/", st)
+	}
+	ui := r.ui.String()
+	if !strings.Contains(ui, "alert:缺失约 ") || !strings.Contains(ui, "备用麦 Studio 中断") {
+		t.Fatalf("ui = %s; want missing-audio + backup-lost alert", ui)
+	}
+	if strings.Contains(ui, "未发送") || strings.Contains(ui, MsgBackupUsed(rx.Name, sd.Name)) {
 		t.Fatalf("unexpected wording in ui: %s", ui)
 	}
 }
@@ -1346,7 +1356,7 @@ func TestBackupIncompleteAlertWinsOverBackupNotice(t *testing.T) {
 // When the main microphone was heard, backup fills an earlier gap and later
 // dies, and main pauses in zeros before returning, Enter still sends (only
 // whole-backup loss withholds Enter) while the notice reports the backup loss.
-func TestBackupPartialDiesBeforeLaterZeroPauseHoldsTheEnter(t *testing.T) {
+func TestBackupPartialDiesBeforeLaterZeroPauseStillSends(t *testing.T) {
 	rx := audio.TakeInput{Source: "local", Name: "Rx", UID: "rx-uid", Transport: "usb"}
 	sd := audio.TakeInput{Source: "local", Name: "Studio", UID: "sd-uid", Transport: "usb"}
 	main := newLive()
@@ -1380,7 +1390,15 @@ func TestBackupPartialDiesBeforeLaterZeroPauseHoldsTheEnter(t *testing.T) {
 	r.c.Enter()
 	r.wait(t)
 
-	wantHeld(t, r, base, "main backup main main", "录音缺 ")
+	if got := r.del.got(); !strings.HasSuffix(got, ";telegram|⏎") {
+		t.Fatalf("delivered = %q, want Enter submitted", got)
+	}
+	if st := state(base); st != "sent/" {
+		t.Fatalf("state = %s, want sent/", st)
+	}
+	if ui := r.ui.String(); !strings.Contains(ui, "alert:缺失约 ") || !strings.Contains(ui, "备用麦 Studio 中断") {
+		t.Fatalf("ui = %s; want alert reporting backup gap/loss", ui)
+	}
 }
 
 // When a main WAV write fails after a backup-filled warm-up, MsgSaveFailed

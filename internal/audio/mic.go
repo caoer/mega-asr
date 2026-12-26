@@ -64,16 +64,20 @@ const micBufferTargetFrames48k = 2048
 
 // micBufferFrames computes the per-process buffer frame size to request for a
 // device running at rate Hz, given its current size cur and supported range
-// [minF, maxF] (0 when unknown). It never shrinks below cur.
+// [minF, maxF] (0 when unknown). It picks the nearest power of two in 256..4096
+// to ~42.67 ms (2048 at 44.1/48 kHz, 1024 at 24 kHz, 512 at 16 kHz, 256 at
+// 8 kHz, 4096 at 96 kHz), clamped to [minF, maxF], so rate drops (e.g. 48->16
+// kHz) do not lock in an oversized buffer.
 func micBufferFrames(rate float64, cur, minF, maxF uint32) uint32 {
 	if rate <= 0 {
 		return cur
 	}
 	want := uint32(math.Round(rate * (float64(micBufferTargetFrames48k) / 48000.0)))
-	// Round up to a power of two (512..4096 at typical rates: 2048 at 44.1/48 kHz,
-	// 1024 at 16/24 kHz, 4096 at 88.2/96 kHz).
-	p := uint32(512)
-	for p < want && p < 8192 {
+	p := uint32(256)
+	for p*2 <= want && p < 4096 {
+		p <<= 1
+	}
+	if p < 4096 && want > p && (want-p) > (p*2-want) {
 		p <<= 1
 	}
 	target := p
@@ -82,9 +86,6 @@ func micBufferFrames(rate float64, cur, minF, maxF uint32) uint32 {
 	}
 	if maxF > 0 && target > maxF {
 		target = maxF
-	}
-	if target < cur {
-		return cur
 	}
 	return target
 }
@@ -278,9 +279,10 @@ func monoOf(bufs []ioBuf, channel int) []float32 {
 	return out
 }
 
-// sampleJumpTracker counts jumps in a Core Audio device's mSampleTime across
-// consecutive callbacks. Only the single IO thread calls observe; lost may be
-// called concurrently.
+// sampleJumpTracker counts audio lost on Core Audio's input path: jumps in
+// mSampleTime across consecutive callbacks and blocks dropped when micRing
+// overruns. Only the single IO thread calls observe / observeDropped; lost
+// may be called concurrently.
 type sampleJumpTracker struct {
 	rate       float64
 	havePrev   bool
@@ -290,6 +292,10 @@ type sampleJumpTracker struct {
 	samples    atomic.Int64
 }
 
+// maxSampleJumpDuration bounds plausible sample-time jumps (filtering clock
+// resets/wrap glitches while still counting multi-second freezes past MicStall).
+const maxSampleJumpDuration = 60 * time.Second
+
 func (t *sampleJumpTracker) observe(sample float64, frames int) {
 	if sample < 0 || frames <= 0 {
 		t.havePrev = false
@@ -297,7 +303,7 @@ func (t *sampleJumpTracker) observe(sample float64, frames int) {
 	}
 	if t.havePrev {
 		jump := sample - t.prevSample - float64(t.prevFrames)
-		maxJump := (MicStall + time.Second).Seconds() * t.rate
+		maxJump := maxSampleJumpDuration.Seconds() * t.rate
 		if jump >= 1 && (t.rate <= 0 || jump <= maxJump) {
 			t.skips.Add(1)
 			t.samples.Add(int64(math.Round(jump)))
@@ -306,6 +312,21 @@ func (t *sampleJumpTracker) observe(sample float64, frames int) {
 	t.prevSample = sample
 	t.prevFrames = frames
 	t.havePrev = true
+}
+
+// observeDropped records a callback whose frames were dropped because micRing
+// was full, plus any preceding HAL sample-time jump.
+func (t *sampleJumpTracker) observeDropped(sample float64, frames int) {
+	if frames <= 0 {
+		return
+	}
+	if sample >= 0 {
+		t.observe(sample, frames)
+	} else {
+		t.havePrev = false
+	}
+	t.skips.Add(1)
+	t.samples.Add(int64(frames))
 }
 
 func (t *sampleJumpTracker) lost() (int, time.Duration) {
@@ -321,10 +342,12 @@ func (t *sampleJumpTracker) lost() (int, time.Duration) {
 // (power of two: 524,288 float32s ≈ 2 MiB ≈ 10.9 s at 48 kHz).
 const micRingCap = 1 << 19
 
-// micRing is a lock-free single-producer, single-consumer ring buffer of mono
-// float32 samples between Core Audio's IO thread (micProc) and the Go pump
-// goroutine. writeMono allocates nothing and takes no locks, avoiding GC
-// assist and channel-mutex priority inversion on the real-time audio thread.
+// micRing is a single-producer, single-consumer ring buffer of mono float32
+// samples between Core Audio's IO thread (micProc) and the Go pump goroutine.
+// writeMono itself allocates nothing and takes no locks, keeping micProc's own
+// Go body free of channel-mutex and slice-allocation pressure; purego's
+// callback trampoline still enters the Go runtime, which the ~43 ms IO buffer
+// absorbs.
 type micRing struct {
 	buf      []float32
 	mask     uint64
@@ -343,13 +366,14 @@ func newMicRing(capPow2 int) *micRing {
 
 // writeMono downmixes bufs (selecting 1-based channel, or averaging all when
 // channel == 0) directly into the ring buffer without allocating. It returns
-// the number of frames in the input (0 if empty).
-func (r *micRing) writeMono(bufs []ioBuf, channel int) int {
-	frames := -1
+// the number of frames in the input (0 if empty) and whether the block was
+// dropped due to a full ring.
+func (r *micRing) writeMono(bufs []ioBuf, channel int) (frames int, dropped bool) {
+	frames = -1
 	total := 0
 	for _, b := range bufs {
 		if b.ch <= 0 {
-			return 0
+			return 0, false
 		}
 		if n := len(b.s) / b.ch; frames < 0 || n < frames {
 			frames = n
@@ -357,13 +381,13 @@ func (r *micRing) writeMono(bufs []ioBuf, channel int) int {
 		total += b.ch
 	}
 	if frames <= 0 {
-		return 0
+		return 0, false
 	}
 	w := r.write.Load()
 	rd := r.read.Load()
 	if (w-rd)+uint64(frames) > uint64(len(r.buf)) {
 		r.overruns.Add(1)
-		return frames
+		return frames, true
 	}
 	mask := r.mask
 	buf := r.buf
@@ -379,13 +403,13 @@ func (r *micRing) writeMono(bufs []ioBuf, channel int) int {
 				buf[(w+uint64(i))&mask] = b.s[i*b.ch+off]
 			}
 			r.write.Store(w + uint64(frames))
-			return frames
+			return frames, false
 		}
 		for i := range frames {
 			buf[(w+uint64(i))&mask] = 0
 		}
 		r.write.Store(w + uint64(frames))
-		return frames
+		return frames, false
 	}
 	totalF := float32(total)
 	if len(bufs) == 1 {
@@ -405,7 +429,7 @@ func (r *micRing) writeMono(bufs []ioBuf, channel int) int {
 			}
 		}
 		r.write.Store(w + uint64(frames))
-		return frames
+		return frames, false
 	}
 	for bi, b := range bufs {
 		for i := range frames {
@@ -426,7 +450,7 @@ func (r *micRing) writeMono(bufs []ioBuf, channel int) int {
 		buf[(w+uint64(i))&mask] /= totalF
 	}
 	r.write.Store(w + uint64(frames))
-	return frames
+	return frames, false
 }
 
 // drain copies all currently available samples out of the ring and advances

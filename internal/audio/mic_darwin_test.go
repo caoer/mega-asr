@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 // Input is the device Start opened, as a take records it: its transport
@@ -156,4 +157,96 @@ func TestLidClosed(t *testing.T) {
 		t.Fatalf("lidClosed %v, ioreg says %v", got, want)
 	}
 	t.Logf("lid closed: %v", want)
+}
+
+func TestRegisterMicGenerationTagPreventsSlotAliasing(t *testing.T) {
+	m1 := &Mic{}
+	registerMic(m1)
+	id1 := m1.id
+	if got := lookupMic(id1); got != m1 {
+		unregisterMic(m1)
+		t.Fatalf("lookupMic(id1) = %p, want %p", got, m1)
+	}
+	unregisterMic(m1)
+	if got := lookupMic(id1); got != nil {
+		t.Fatalf("lookupMic(id1) after unregister = %p, want nil", got)
+	}
+
+	m2 := &Mic{}
+	registerMic(m2)
+	defer unregisterMic(m2)
+	if m2.slot != m1.slot {
+		t.Skipf("slot %d was taken concurrently (got %d)", m1.slot, m2.slot)
+	}
+	if m2.id == id1 {
+		t.Fatalf("reused slot %d got identical id %#x", m2.slot, m2.id)
+	}
+	if got := lookupMic(id1); got != nil {
+		t.Fatalf("stale id1 aliased reused slot m2 (%p)", got)
+	}
+	if got := lookupMic(m2.id); got != m2 {
+		t.Fatalf("lookupMic(m2.id) = %p, want %p", got, m2)
+	}
+}
+
+func TestMicProcOverrunCountsLostAndStampsFirstBlock(t *testing.T) {
+	m := &Mic{
+		micState: micState{
+			ring:  newMicRing(8),
+			began: time.Now().Add(-10 * time.Millisecond),
+			jumps: sampleJumpTracker{rate: 48000},
+		},
+	}
+	registerMic(m)
+	defer unregisterMic(m)
+
+	type audioBuf struct {
+		ch   uint32
+		size uint32
+		data unsafe.Pointer
+	}
+	type audioBufList struct {
+		num  uint32
+		pad  uint32
+		buf0 audioBuf
+	}
+	type audioTS struct {
+		sample float64
+		_      [48]byte
+		flags  uint32
+	}
+
+	makeCall := func(sample float64, samples []float32) {
+		abl := audioBufList{
+			num: 1,
+			buf0: audioBuf{
+				ch:   1,
+				size: uint32(len(samples) * 4),
+				data: unsafe.Pointer(&samples[0]),
+			},
+		}
+		ts := audioTS{sample: sample, flags: 1}
+		micProc(0, nil, unsafe.Pointer(&abl), unsafe.Pointer(&ts), nil, nil, m.id)
+	}
+
+	// First block (6 samples) fits and stamps firstBlock & lastBlock.
+	makeCall(1000, []float32{1, 2, 3, 4, 5, 6})
+	if m.FirstBlock().IsZero() {
+		t.Fatal("FirstBlock is zero after first callback")
+	}
+	lastAfterFirst := m.lastBlock.Load()
+	if lastAfterFirst == 0 {
+		t.Fatal("lastBlock is zero after first callback")
+	}
+
+	// Second block (4 samples) overflows the 8-sample ring: counted in Lost(),
+	// and lastBlock does NOT advance.
+	time.Sleep(2 * time.Millisecond)
+	makeCall(1006, []float32{7, 8, 9, 10})
+	if n, d := m.Lost(); n != 1 || d <= 0 {
+		t.Fatalf("Lost() after ring overrun = (%d, %v), want (1, >0)", n, d)
+	}
+	if m.lastBlock.Load() != lastAfterFirst {
+		t.Fatalf("lastBlock advanced on dropped ring overrun (%d -> %d)", lastAfterFirst, m.lastBlock.Load())
+	}
 }
