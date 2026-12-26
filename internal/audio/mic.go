@@ -3,6 +3,8 @@ package audio
 import (
 	"errors"
 	"fmt"
+	"math"
+	"sync/atomic"
 	"time"
 )
 
@@ -13,8 +15,7 @@ var ErrMicUnsupported = errors.New("local mic capture needs macOS")
 // device itself — no aggregate and no process tap, so macOS asks for the
 // Microphone grant only. A pinned device that is not connected falls back
 // to a wired input (see pickInput) and Note says so. A device that stops
-// calling back for MicStall ends the stream with an error naming it; time it
-// leaves out is zeros in the stream, named by Lost (see MicGap).
+// calling back for MicStall ends the stream with an error naming it.
 type Mic struct {
 	UID string // input device UID; "" or "default" is the system default input
 	// Name is the pinned device's display name, for the note when it is not
@@ -55,10 +56,38 @@ const BluetoothWarmup = 6 * time.Second
 // (p90), so 300 ms alone clips the final syllable on Bluetooth routes.
 const BluetoothTail = 650 * time.Millisecond
 
-// BluetoothLag is how far a Bluetooth input's sound arrives behind a wired
-// input's (140 ms, by the recordings of two headsets beside a
-// backup track): the same word lies that much later on its track.
-const BluetoothLag = 140 * time.Millisecond
+// micBufferTargetFrames48k is the per-process Core Audio IO buffer size
+// requested at 48 kHz (42.67 ms per cycle, 4x the default 512-frame 10.67 ms
+// cycle). Scaled proportionally for other sample rates and clamped to the
+// device's kAudioDevicePropertyBufferFrameSizeRange.
+const micBufferTargetFrames48k = 2048
+
+// micBufferFrames computes the per-process buffer frame size to request for a
+// device running at rate Hz, given its current size cur and supported range
+// [minF, maxF] (0 when unknown). It never shrinks below cur.
+func micBufferFrames(rate float64, cur, minF, maxF uint32) uint32 {
+	if rate <= 0 {
+		return cur
+	}
+	want := uint32(math.Round(rate * (float64(micBufferTargetFrames48k) / 48000.0)))
+	// Round up to a power of two (512..4096 at typical rates: 2048 at 44.1/48 kHz,
+	// 1024 at 16/24 kHz, 4096 at 88.2/96 kHz).
+	p := uint32(512)
+	for p < want && p < 8192 {
+		p <<= 1
+	}
+	target := p
+	if minF > 0 && target < minF {
+		target = minF
+	}
+	if maxF > 0 && target > maxF {
+		target = maxF
+	}
+	if target < cur {
+		return cur
+	}
+	return target
+}
 
 func effectiveTail(tail time.Duration, d inputDev) time.Duration {
 	if tail > 0 && d.bluetooth() && tail < BluetoothTail {
@@ -249,55 +278,191 @@ func monoOf(bufs []ioBuf, channel int) []float32 {
 	return out
 }
 
-// MicGap is how long a hole in a device's stream is before Lost names it.
-// Core Audio skips a client's cycles when the Mac is too busy to serve them,
-// one or a few of about 10 ms at a time, and a device can pause for longer.
-// Every hole is kept in the stream as zeros, so a word stays at the time it
-// was said.
-const MicGap = 100 * time.Millisecond
-
-// Span is a stretch [From, To) of a stream's samples.
-type Span struct{ From, To int }
-
-// Lost is what a device left out of a stream, which holds zeros there: the
-// holes over MicGap one by one, and the shorter ones' number and time.
-type Lost struct {
-	Spans []Span
-	Skips int
-	Short time.Duration
+// sampleJumpTracker counts jumps in a Core Audio device's mSampleTime across
+// consecutive callbacks. Only the single IO thread calls observe; lost may be
+// called concurrently.
+type sampleJumpTracker struct {
+	rate       float64
+	havePrev   bool
+	prevSample float64
+	prevFrames int
+	skips      atomic.Int64
+	samples    atomic.Int64
 }
 
-// micBlock is one callback's mono samples, when it came, counted from the
-// device's start, and the device's own count of the samples before it, below
-// 0 when it gives none.
-type micBlock struct {
-	at     time.Duration
-	sample float64
-	s      []float32
+func (t *sampleJumpTracker) observe(sample float64, frames int) {
+	if sample < 0 || frames <= 0 {
+		t.havePrev = false
+		return
+	}
+	if t.havePrev {
+		jump := sample - t.prevSample - float64(t.prevFrames)
+		maxJump := (MicStall + time.Second).Seconds() * t.rate
+		if jump >= 1 && (t.rate <= 0 || jump <= maxJump) {
+			t.skips.Add(1)
+			t.samples.Add(int64(math.Round(jump)))
+		}
+	}
+	t.prevSample = sample
+	t.prevFrames = frames
+	t.havePrev = true
 }
+
+func (t *sampleJumpTracker) lost() (int, time.Duration) {
+	n := int(t.skips.Load())
+	if n == 0 || t.rate <= 0 {
+		return 0, 0
+	}
+	samples := t.samples.Load()
+	return n, time.Duration(math.Round(float64(samples) / t.rate * float64(time.Second)))
+}
+
+// micRingCap is the SPSC ring buffer capacity in device-rate mono samples
+// (power of two: 524,288 float32s ≈ 2 MiB ≈ 10.9 s at 48 kHz).
+const micRingCap = 1 << 19
+
+// micRing is a lock-free single-producer, single-consumer ring buffer of mono
+// float32 samples between Core Audio's IO thread (micProc) and the Go pump
+// goroutine. writeMono allocates nothing and takes no locks, avoiding GC
+// assist and channel-mutex priority inversion on the real-time audio thread.
+type micRing struct {
+	buf      []float32
+	mask     uint64
+	write    atomic.Uint64
+	read     atomic.Uint64
+	closed   atomic.Bool
+	overruns atomic.Int64
+}
+
+func newMicRing(capPow2 int) *micRing {
+	return &micRing{
+		buf:  make([]float32, capPow2),
+		mask: uint64(capPow2 - 1),
+	}
+}
+
+// writeMono downmixes bufs (selecting 1-based channel, or averaging all when
+// channel == 0) directly into the ring buffer without allocating. It returns
+// the number of frames in the input (0 if empty).
+func (r *micRing) writeMono(bufs []ioBuf, channel int) int {
+	frames := -1
+	total := 0
+	for _, b := range bufs {
+		if b.ch <= 0 {
+			return 0
+		}
+		if n := len(b.s) / b.ch; frames < 0 || n < frames {
+			frames = n
+		}
+		total += b.ch
+	}
+	if frames <= 0 {
+		return 0
+	}
+	w := r.write.Load()
+	rd := r.read.Load()
+	if (w-rd)+uint64(frames) > uint64(len(r.buf)) {
+		r.overruns.Add(1)
+		return frames
+	}
+	mask := r.mask
+	buf := r.buf
+	if channel > 0 {
+		ch := channel
+		for _, b := range bufs {
+			if ch > b.ch {
+				ch -= b.ch
+				continue
+			}
+			off := ch - 1
+			for i := range frames {
+				buf[(w+uint64(i))&mask] = b.s[i*b.ch+off]
+			}
+			r.write.Store(w + uint64(frames))
+			return frames
+		}
+		for i := range frames {
+			buf[(w+uint64(i))&mask] = 0
+		}
+		r.write.Store(w + uint64(frames))
+		return frames
+	}
+	totalF := float32(total)
+	if len(bufs) == 1 {
+		b := bufs[0]
+		if b.ch == 1 {
+			for i := range frames {
+				buf[(w+uint64(i))&mask] = b.s[i]
+			}
+		} else {
+			for i := range frames {
+				var acc float32
+				base := i * b.ch
+				for c := range b.ch {
+					acc += b.s[base+c]
+				}
+				buf[(w+uint64(i))&mask] = acc / totalF
+			}
+		}
+		r.write.Store(w + uint64(frames))
+		return frames
+	}
+	for bi, b := range bufs {
+		for i := range frames {
+			var acc float32
+			base := i * b.ch
+			for c := range b.ch {
+				acc += b.s[base+c]
+			}
+			pos := (w + uint64(i)) & mask
+			if bi == 0 {
+				buf[pos] = acc
+			} else {
+				buf[pos] += acc
+			}
+		}
+	}
+	for i := range frames {
+		buf[(w+uint64(i))&mask] /= totalF
+	}
+	r.write.Store(w + uint64(frames))
+	return frames
+}
+
+// drain copies all currently available samples out of the ring and advances
+// the read cursor. Returns nil when empty.
+func (r *micRing) drain() []float32 {
+	rd := r.read.Load()
+	w := r.write.Load()
+	n := w - rd
+	if n == 0 {
+		return nil
+	}
+	out := make([]float32, n)
+	start := rd & r.mask
+	first := min(n, uint64(len(r.buf))-start)
+	copy(out[:first], r.buf[start:start+first])
+	if first < n {
+		copy(out[first:], r.buf[:n-first])
+	}
+	r.read.Store(w)
+	return out
+}
+
+func (r *micRing) close() { r.closed.Store(true) }
 
 // micPump resamples a device's mono blocks to Rate and delivers them on
-// out, which it closes once raw is closed and drained. Where the device's
-// sample count jumps, or no block came for more than MicGap, zeros go out in
-// the missing samples' place and lost is told. ended, when set, is when the
-// device was closed: the time since its last block is lost too, from MicGap
-// on. No block within first, or none for stall after one, halts the device
-// with an error naming it; halt closes raw.
+// out, which it closes once raw is closed and drained. No block within
+// first, or none for stall after one, halts the device with an error naming
+// it; halt closes raw.
 type micPump struct {
 	name         string
-	rate         float64
-	raw          <-chan micBlock
+	raw          <-chan []float32
 	out          chan<- []int16
 	rs           *resampler
 	first, stall time.Duration
 	halt         func(error)
-	lost         func(from, to int)
-	ended        func() time.Duration
 	deviceWatch  bool
-
-	last  *micBlock
-	sent  int     // samples delivered on out
-	ahead float64 // samples put in by the clock that the sample count may still jump over
 }
 
 func (p *micPump) run() {
@@ -312,16 +477,11 @@ func (p *micPump) run() {
 		select {
 		case b, ok := <-p.raw:
 			if !ok {
-				if p.ended != nil && p.last != nil {
-					if d := p.ended() - p.last.at; d > MicGap {
-						p.hole(d.Seconds() * p.rate)
-					}
-				}
 				return
 			}
-			p.catchUp(b)
-			p.send(b.s)
-			p.last = &b
+			if s := p.rs.push(b); len(s) > 0 {
+				p.out <- s
+			}
 			if stalled != nil {
 				timer.Reset(p.stall)
 			}
@@ -330,63 +490,6 @@ func (p *micPump) run() {
 			p.halt(fmt.Errorf("%s stopped delivering audio", p.name))
 		}
 	}
-}
-
-// catchUp puts in what the device left out between the last block and b: the
-// jump in its sample count, and time over MicGap that the count does not
-// show. A callback that ran late shows first as time, then as a jump; ahead
-// keeps the second from counting again.
-func (p *micPump) catchUp(b micBlock) {
-	if p.last == nil {
-		return
-	}
-	if b.at-p.last.at > time.Second {
-		p.ahead = 0
-	}
-	n := 0.0
-	if b.sample >= 0 && p.last.sample >= 0 {
-		if n = b.sample - p.last.sample - float64(len(p.last.s)); n < 0 || n > MicStall.Seconds()*p.rate {
-			n = 0 // the device counts anew
-		}
-		d := min(n, p.ahead)
-		n, p.ahead = n-d, p.ahead-d
-	}
-	quiet := (b.at-p.last.at).Seconds()*p.rate - float64(len(b.s)) - n
-	if quiet > MicGap.Seconds()*p.rate {
-		n += quiet
-		p.ahead += quiet
-	}
-	p.hole(n)
-}
-
-// hole delivers n missing device samples as zeros.
-func (p *micPump) hole(n float64) {
-	if n < 1 {
-		return
-	}
-	from := p.sent
-	p.send(make([]float32, int(n)))
-	if p.lost != nil {
-		p.lost(from, p.sent)
-	}
-}
-
-func (p *micPump) send(b []float32) {
-	if s := p.rs.push(b); len(s) > 0 {
-		p.sent += len(s)
-		p.out <- s
-	}
-}
-
-// add notes a hole [from, to).
-func (l *Lost) add(from, to int) {
-	d := time.Duration(to-from) * time.Second / Rate
-	if d < MicGap {
-		l.Skips++
-		l.Short += d
-		return
-	}
-	l.Spans = append(l.Spans, Span{from, to})
 }
 
 // watchInput checks the device clock independently of a blocked output pump.

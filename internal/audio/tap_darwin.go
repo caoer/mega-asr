@@ -52,6 +52,7 @@ var (
 	caErr  error
 
 	getPropData     func(obj uint32, a *propAddr, qsz uint32, q unsafe.Pointer, size *uint32, data unsafe.Pointer) int32
+	setPropData     func(obj uint32, a *propAddr, qsz uint32, q unsafe.Pointer, size uint32, data unsafe.Pointer) int32
 	getPropDataSize func(obj uint32, a *propAddr, qsz uint32, q unsafe.Pointer, size *uint32) int32
 	createTap       func(desc objc.ID, out *uint32) int32
 	destroyTap      func(tap uint32) int32
@@ -89,6 +90,7 @@ func loadHAL() error {
 		}
 		caCA = ca
 		purego.RegisterLibFunc(&getPropData, ca, "AudioObjectGetPropertyData")
+		purego.RegisterLibFunc(&setPropData, ca, "AudioObjectSetPropertyData")
 		purego.RegisterLibFunc(&getPropDataSize, ca, "AudioObjectGetPropertyDataSize")
 		purego.RegisterLibFunc(&createIOProcID, ca, "AudioDeviceCreateIOProcID")
 		purego.RegisterLibFunc(&destroyIOProcID, ca, "AudioDeviceDestroyIOProcID")
@@ -141,6 +143,19 @@ func propU32(obj uint32, sel, scope string) (v uint32, ok bool) {
 func propF64(obj uint32, sel, scope string) (v float64) {
 	propRaw(obj, sel, scope, unsafe.Pointer(&v), 8)
 	return
+}
+
+func setPropU32(obj uint32, sel, scope string, v uint32) int32 {
+	a := propAddr{fourcc(sel), fourcc(scope), 0}
+	return setPropData(obj, &a, 0, nil, 4, unsafe.Pointer(&v))
+}
+
+func propRange(obj uint32, sel, scope string) (minV, maxV float64, ok bool) {
+	var r [2]float64
+	if !propRaw(obj, sel, scope, unsafe.Pointer(&r[0]), 16) {
+		return 0, 0, false
+	}
+	return r[0], r[1], true
 }
 
 func propIDs(obj uint32, sel, scope string) []uint32 {

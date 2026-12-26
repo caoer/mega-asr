@@ -848,9 +848,14 @@ func TestPartialTakeIsSentWithoutEnter(t *testing.T) {
 	pane := store.Target{Kind: "herdr", Pane: "w1:p2"}
 	held := store.Event{Ev: "hold", Why: session.HoldRefineFailed, Text: "用海库跑一下"}
 	for name, evs := range map[string][]store.Event{
-		"failed chunk":  {{Ev: "stop", Kind: "enter", DurS: 1}, {Ev: "text", Engine: "funasr", FailedChunks: 1}, held},
-		"capture error": {{Ev: "stop", Kind: "enter", DurS: 1}, {Ev: "capture_error", Why: "device gone"}, {Ev: "text", Engine: "funasr"}, held},
-		"send_on":       {{Ev: "stop", Kind: "tap", DurS: 1}, {Ev: "send_on"}, {Ev: "text", Engine: "funasr", FailedChunks: 2}, held},
+		"failed chunk":     {{Ev: "stop", Kind: "enter", DurS: 1}, {Ev: "text", Engine: "funasr", FailedChunks: 1}, held},
+		"capture error":    {{Ev: "stop", Kind: "enter", DurS: 1}, {Ev: "capture_error", Why: "device gone"}, {Ev: "text", Engine: "funasr"}, held},
+		"send_on":          {{Ev: "stop", Kind: "tap", DurS: 1}, {Ev: "send_on"}, {Ev: "text", Engine: "funasr", FailedChunks: 2}, held},
+		"gap":              {{Ev: "stop", Kind: "enter", DurS: 3}, {Ev: "gap", AfterS: 0, DurS: 1.5}, {Ev: "text", Engine: "funasr"}, held},
+		"hold incomplete":  {{Ev: "stop", Kind: "enter", DurS: 3}, {Ev: "text", Engine: "funasr"}, {Ev: "hold", Why: "incomplete", Text: "用海库跑一下"}},
+		"stream_end+enter": {{Ev: "stop", Kind: "stream_end", DurS: 3}, {Ev: "send_on"}, {Ev: "text", Engine: "funasr"}, held},
+		"write_err+enter":  {{Ev: "stop", Kind: "write_error", DurS: 3}, {Ev: "send_on"}, {Ev: "text", Engine: "funasr"}, held},
+		"auto+enter":       {{Ev: "stop", Kind: "auto", DurS: 3}, {Ev: "send_on"}, {Ev: "text", Engine: "funasr"}, held},
 	} {
 		dir := t.TempDir()
 		base := writeTake(t, dir, "20200314-092653", pane, evs...)
@@ -880,6 +885,8 @@ func TestKeypadTakeNamesItsDestination(t *testing.T) {
 		{"ended with Enter", "telegram", []store.Event{{Ev: "stop", Kind: "enter", DurS: 1}, {Ev: "text", Engine: "funasr"}, held}},
 		{"ended with a tap", "cursor", []store.Event{{Ev: "stop", Kind: "tap", DurS: 1}, {Ev: "text", Engine: "funasr"}, held}},
 		{"Enter on a partial text", "cursor", []store.Event{{Ev: "stop", Kind: "enter", DurS: 1}, {Ev: "text", Engine: "funasr", FailedChunks: 1}, held}},
+		{"Enter on a gap take", "cursor", []store.Event{{Ev: "stop", Kind: "enter", DurS: 3}, {Ev: "gap", AfterS: 1, DurS: 2}, {Ev: "text", Engine: "funasr"}, held}},
+		{"Enter on an incomplete hold", "cursor", []store.Event{{Ev: "stop", Kind: "enter", DurS: 3}, {Ev: "text", Engine: "funasr"}, {Ev: "hold", Why: "incomplete", Text: "用海库跑一下"}}},
 	} {
 		dir := t.TempDir()
 		base := writeTake(t, dir, "20200314-092653", chat, tc.evs...)

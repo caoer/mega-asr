@@ -9,10 +9,6 @@ import "time"
 // stream that gave no more than that has delivered nothing worth a take.
 const HeardAfter = MinSamples * time.Second / Rate
 
-// LostAfter is how long a stretch of nothing is before words can be missing
-// in it: the length of a short word.
-const LostAfter = 200 * time.Millisecond
-
 // Hearing follows whether a stream has been heard: a run of HeardAfter
 // above DeadLevel, block by block. For one goroutine.
 type Hearing struct {

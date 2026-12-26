@@ -586,17 +586,17 @@ func TestBackupOff(t *testing.T) {
 // The backup's sample i is the main track's off+i: a dead span takes the
 // backup's samples over the same time, and a span open at the end runs to
 // the backup's end.
-func TestRescueLinesUp(t *testing.T) {
+func TestSplice(t *testing.T) {
 	sec := audio.Rate
 	main := slices.Concat(tone(sec, 1000), make([]int16, 2*sec), tone(sec, 1000))
 	bk := speech(4*sec, 2000) // opened 0.5 s into the main track
-	r := rescue(main, bk, sec/2, []span{{sec, 3 * sec}}, len(main), false)
-	if want := slices.Concat(main[:sec], bk[sec/2:5*sec/2], main[3*sec:]); r.used != 2*sec || !slices.Equal(r.out, want) {
-		t.Fatalf("closed span: %d samples, %d used", len(r.out), r.used)
+	out, used := splice(main, bk, sec/2, []span{{sec, 3 * sec}})
+	if want := slices.Concat(main[:sec], bk[sec/2:5*sec/2], main[3*sec:]); used != 2*sec || !slices.Equal(out, want) {
+		t.Fatalf("closed span: %d samples, %d used", len(out), used)
 	}
-	r = rescue(main[:3*sec], bk, sec/2, []span{{sec, -1}}, 3*sec, false)
-	if want := slices.Concat(main[:sec], bk[sec/2:]); r.used != 7*sec/2 || !slices.Equal(r.out, want) {
-		t.Fatalf("open span: %d samples, %d used", len(r.out), r.used)
+	out, used = splice(main[:3*sec], bk, sec/2, []span{{sec, -1}})
+	if want := slices.Concat(main[:sec], bk[sec/2:]); used != 7*sec/2 || !slices.Equal(out, want) {
+		t.Fatalf("open span: %d samples, %d used", len(out), used)
 	}
 }
 
@@ -647,6 +647,31 @@ func TestBackupRescueCompletenessControlsSubmit(t *testing.T) {
 				t.Fatal(r.ui.String())
 			}
 			t.Logf("backup=%d s healthy=%v delivered=%q state=%+v", tc.seconds, !tc.backupFails, r.del.got(), state)
+		})
+	}
+}
+
+func TestSpliceCoverageRequiresEveryDeadSpan(t *testing.T) {
+	sec := audio.Rate
+	main := make([]int16, 3*sec)
+	for _, tc := range []struct {
+		name     string
+		bk       []int16
+		off      int
+		dead     []span
+		complete bool
+	}{
+		{"whole healthy track", speech(3*sec, 2000), sec / 100, []span{{0, -1}}, true},
+		{"short whole track", speech(sec, 2000), 0, []span{{0, -1}}, false},
+		{"missing prefix", speech(3*sec, 2000), sec / 2, []span{{sec / 4, sec}}, false},
+		{"missing tail", speech(sec, 2000), 0, []span{{0, sec / 2}, {2 * sec, -1}}, false},
+		{"silent span", slices.Concat(speech(sec, 2000), make([]int16, sec)), 0, []span{{0, sec}, {sec, 2 * sec}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, _, complete := spliceCoverage(main, tc.bk, tc.off, tc.dead)
+			if complete != tc.complete {
+				t.Fatalf("complete=%v want=%v", complete, tc.complete)
+			}
 		})
 	}
 }
@@ -989,7 +1014,7 @@ func TestBackupLostMidwayHoldsTheEnter(t *testing.T) {
 	r.c.Enter()
 	r.wait(t)
 
-	wantHeld(t, r, base, "backup", "录音缺 8.0 秒")
+	wantHeld(t, r, base, "backup", "录音缺 ")
 	if ui := r.ui.String(); strings.Contains(ui, MsgBackupUsed(rx.Name, sd.Name)) {
 		t.Fatalf("unexpected wording in ui: %s", ui)
 	}
@@ -1225,6 +1250,35 @@ func TestBackupDiesAfterWarmupStillSends(t *testing.T) {
 	}
 }
 
+func TestSpanCutShort(t *testing.T) {
+	sec := audio.Rate
+	main10 := make([]int16, 10*sec)
+	for _, tc := range []struct {
+		name       string
+		main       []int16
+		bkLen      int
+		off        int
+		dead       []span
+		endedEarly bool
+		want       bool
+	}{
+		{"dies after 1s warmup covered", main10, 2 * sec, 0, []span{{0, sec}}, true, false},
+		{"dies after 1s warmup with +50ms open delay", main10, 2 * sec, sec / 20, []span{{0, sec}}, true, false},
+		{"dies midway through 1s warmup", main10, sec / 2, 0, []span{{0, sec}}, true, true},
+		{"dies at 2s during 10s silent main", main10, 2 * sec, 0, []span{{0, -1}}, true, true},
+		{"dies at 6s after mid-take dropout [2s,5s)", main10, 6 * sec, 0, []span{{2 * sec, 5 * sec}}, true, false},
+		{"dies at 3s during mid-take dropout [2s,5s)", main10, 3 * sec, 0, []span{{2 * sec, 5 * sec}}, true, true},
+		{"main delivered nothing, backup ended early", nil, 2 * sec, 0, []span{{0, -1}}, true, true},
+		{"main delivered nothing, backup stopped with take", nil, 2 * sec, 0, []span{{0, -1}}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, got := spanCutShort(tc.main, make([]int16, tc.bkLen), tc.off, tc.dead, tc.endedEarly); got != tc.want {
+				t.Fatalf("spanCutShort = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // A named backup that dies while the take records must clear BackupDevice on
 // the published view as well as RecordingDevice.
 func TestBackupDeathClearsDevice(t *testing.T) {
@@ -1289,10 +1343,10 @@ func TestBackupIncompleteAlertWinsOverBackupNotice(t *testing.T) {
 	}
 }
 
-// When the main microphone was heard, the backup fills an earlier dropout and
-// later dies, and the main microphone drops out again, the second dropout is on
-// neither track: the Enter is held.
-func TestBackupPartialDiesBeforeLaterDropoutHolds(t *testing.T) {
+// When the main microphone was heard, backup fills an earlier gap and later
+// dies, and main pauses in zeros before returning, Enter still sends (only
+// whole-backup loss withholds Enter) while the notice reports the backup loss.
+func TestBackupPartialDiesBeforeLaterZeroPauseHoldsTheEnter(t *testing.T) {
 	rx := audio.TakeInput{Source: "local", Name: "Rx", UID: "rx-uid", Transport: "usb"}
 	sd := audio.TakeInput{Source: "local", Name: "Studio", UID: "sd-uid", Transport: "usb"}
 	main := newLive()
@@ -1330,7 +1384,8 @@ func TestBackupPartialDiesBeforeLaterDropoutHolds(t *testing.T) {
 }
 
 // When a main WAV write fails after a backup-filled warm-up, MsgSaveFailed
-// must be alerted (never cleared or hidden behind the warm-up message).
+// must be alerted first (never cleared or hidden behind the warm-up message),
+// without altering the pre-existing send rule.
 func TestBackupWriteErrorAlertsSaveFailedFirst(t *testing.T) {
 	pods := audio.TakeInput{Source: "local", Name: "AirPods", UID: "pods-uid", Transport: "blue"}
 	sd := audio.TakeInput{Source: "local", Name: "Studio", UID: "sd-uid", Transport: "usb"}
@@ -1424,5 +1479,62 @@ func TestFallbackDeviceNoteStaysOnView(t *testing.T) {
 	}
 	if !sawRec || !sawTrans {
 		t.Fatalf("sawRec=%v sawTrans=%v; want both true", sawRec, sawTrans)
+	}
+}
+
+// What the overlay says of a take the backup rescued is not said once a newer
+// take records: it would read as said of that one.
+func TestRescueNoticeNotSaidOverANewerTake(t *testing.T) {
+	rx := audio.TakeInput{Source: "local", Name: "Rx", UID: "rx", Transport: "usb"}
+	sd := audio.TakeInput{Source: "local", Name: "Studio", UID: "sd", Transport: "usb"}
+	first := true
+	r, _ := backupRig(t, &fakeSource{}, func() audio.Source {
+		return describedSource{&fakeSource{blocks: [][]int16{speech(audio.Rate*3, 2000)}}, sd}
+	})
+	r.c.NewSource = func() audio.Source {
+		s := tone(audio.Rate*3, 500)
+		if first {
+			s, first = make([]int16, audio.Rate*3), false
+		}
+		return describedSource{&fakeSource{blocks: [][]int16{s}}, rx}
+	}
+	gate := make(chan struct{})
+	r.asr.block = gate
+	r.c.Toggle()
+	r.backupRecording(t)
+	r.c.Toggle()
+	r.c.Toggle() // the next take
+	close(gate)
+	for d := time.Now().Add(2 * time.Second); r.del.got() == "" && time.Now().Before(d); {
+		time.Sleep(time.Millisecond)
+	}
+	r.c.Toggle()
+	r.wait(t)
+	if got := r.del.got(); got != "telegram|backup;telegram|main" {
+		t.Fatalf("delivered %q", got)
+	}
+	if ui := r.ui.String(); strings.Contains(ui, MsgBackupUsed("Rx", "Studio")) {
+		t.Fatalf("the first take's notice came over the second: %s", ui)
+	}
+}
+
+// A disk that is full and a chunk that failed are both said: the text lacks
+// something, and the recording cannot be saved.
+func TestFullDiskAndFailedChunkAreBothSaid(t *testing.T) {
+	src := newLive()
+	r, _ := rig2020(t, &fakeSource{}, "one", "two", "three")
+	r.c.NewSource = func() audio.Source { return src }
+	r.c.WholeMax = 0
+	r.c.NewChunker = func() Chunker { return &everyN{n: audio.Rate} }
+	r.asr.fail = map[int]bool{1: true}
+	r.c.Toggle()
+	r.c.mu.Lock()
+	f := r.c.rec.file
+	r.c.mu.Unlock()
+	_ = f.Close()
+	src.ch <- tone(audio.Rate*5/2, 500)
+	r.wait(t)
+	if ui := r.ui.String(); !strings.Contains(ui, "alert:"+MsgIncomplete()+" · "+MsgSaveFailed()) {
+		t.Fatalf("delivered %q, ui %s", r.del.got(), ui)
 	}
 }

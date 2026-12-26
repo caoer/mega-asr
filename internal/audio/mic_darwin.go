@@ -25,25 +25,61 @@ type micState struct {
 	note       string
 	e          error
 	id         uintptr
+	slot       int
 	proc       uintptr
-	raw        chan micBlock // mono blocks at the device's rate
-	lost       Lost          // what the device left out
-	endedAt    atomic.Int64  // when halt closed the device, since began
-	done       chan struct{} // closed once the output channel is
+	ring       *micRing       // lock-free SPSC ring written by micProc
+	raw        chan []float32 // mono blocks at the device's rate
+	done       chan struct{}  // closed once the output channel is
 
-	held      bool        // Start holds the device warm (see holdWarm); halt releases it
-	stopReq   atomic.Bool // Stop was called: a later failure is not the take's
-	stopping  atomic.Bool // the device is going down: micProc returns at once
-	haltOnce  sync.Once
-	overruns  atomic.Int64
-	began     time.Time
-	lastBlock atomic.Int64
+	held       bool        // Start holds the device warm (see holdWarm); halt releases it
+	stopReq    atomic.Bool // Stop was called: a later failure is not the take's
+	stopping   atomic.Bool // the device is going down: micProc returns at once
+	haltOnce   sync.Once
+	overruns   atomic.Int64
+	jumps      sampleJumpTracker
+	began      time.Time
+	firstBlock atomic.Int64
+	lastBlock  atomic.Int64
 }
 
 var (
-	mics   sync.Map // client data → *Mic
-	micSeq atomic.Uintptr
+	micSlots [64]atomic.Pointer[Mic]
+	mics     sync.Map // fallback client data → *Mic when slots are full
+	micSeq   atomic.Uintptr
 )
+
+func registerMic(m *Mic) {
+	m.id = micSeq.Add(1)
+	m.slot = -1
+	for i := range micSlots {
+		if micSlots[i].CompareAndSwap(nil, m) {
+			m.slot = i
+			m.id = uintptr(i + 1)
+			return
+		}
+	}
+	m.id = uintptr(len(micSlots)) + micSeq.Add(1)
+	mics.Store(m.id, m)
+}
+
+func lookupMic(client uintptr) *Mic {
+	if client >= 1 && client <= uintptr(len(micSlots)) {
+		return micSlots[client-1].Load()
+	}
+	v, ok := mics.Load(client)
+	if !ok {
+		return nil
+	}
+	return v.(*Mic)
+}
+
+func unregisterMic(m *Mic) {
+	if m.slot >= 0 && m.slot < len(micSlots) {
+		micSlots[m.slot].Store(nil)
+		return
+	}
+	mics.Delete(m.id)
+}
 
 var (
 	ioKitOnce sync.Once
@@ -144,17 +180,31 @@ func (m *Mic) Start(ctx context.Context) (<-chan []int16, error) {
 		return nil, fmt.Errorf("%s reports no sample rate", d.name)
 	}
 	m.dev, m.note, m.sampleRate = d, note, math.Round(rate)
-	m.raw = make(chan micBlock, 1024) // ≈ 10 s of 512-frame blocks
-	m.id = micSeq.Add(1)
-	mics.Store(m.id, m)
+	m.jumps.rate = rate
+	// Request a longer per-process Core Audio IO buffer (~43 ms, 2048 frames at
+	// 48 kHz) before registering the IOProc so Go runtime scheduling jitter under
+	// host CPU load fits inside one IO cycle without affecting other apps.
+	curBuf, _ := propU32(d.id, "fsiz", "inpt")
+	var minF, maxF uint32
+	if lo, hi, ok := propRange(d.id, "fsz#", "inpt"); ok {
+		minF, maxF = uint32(math.Ceil(lo)), uint32(math.Floor(hi))
+	}
+	if wantBuf := micBufferFrames(rate, curBuf, minF, maxF); wantBuf > curBuf {
+		if st := setPropU32(d.id, "fsiz", "inpt", wantBuf); st != 0 {
+			log.Printf("mic: %s: set buffer frames %d->%d: %s", d.name, curBuf, wantBuf, statusText(st))
+		}
+	}
+	m.ring = newMicRing(micRingCap)
+	m.raw = make(chan []float32, 256)
+	registerMic(m)
 	if st := createIOProcID(d.id, micCallback, m.id, &m.proc); st != 0 {
-		mics.Delete(m.id)
+		unregisterMic(m)
 		return nil, fmt.Errorf("%s: AudioDeviceCreateIOProcID: %s", d.name, statusText(st))
 	}
 	m.began = time.Now()
 	if st := devStart(d.id, m.proc); st != 0 {
 		destroyIOProcID(d.id, m.proc)
-		mics.Delete(m.id)
+		unregisterMic(m)
 		return nil, fmt.Errorf("%s: AudioDeviceStart: %s", d.name, statusText(st))
 	}
 	switch warmFor(m.Backup, m.Warm, d) {
@@ -166,13 +216,24 @@ func (m *Mic) Start(ctx context.Context) (<-chan []int16, error) {
 	}
 	out := make(chan []int16, 256)
 	m.done = make(chan struct{})
-	p := &micPump{name: d.name, rate: rate, raw: m.raw, out: out, rs: newResampler(rate), first: micFirstBlock, stall: MicStall, halt: m.halt, deviceWatch: true,
-		lost: func(from, to int) {
-			m.mu.Lock()
-			m.lost.add(from, to)
-			m.mu.Unlock()
-		},
-		ended: func() time.Duration { return time.Duration(m.endedAt.Load()) }}
+	go func() {
+		defer close(m.raw)
+		tick := time.NewTicker(5 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			if b := m.ring.drain(); len(b) > 0 {
+				m.raw <- b
+			}
+			if m.ring.closed.Load() {
+				if b := m.ring.drain(); len(b) > 0 {
+					m.raw <- b
+				}
+				return
+			}
+			<-tick.C
+		}
+	}()
+	p := &micPump{name: d.name, raw: m.raw, out: out, rs: newResampler(rate), first: micFirstBlock, stall: MicStall, halt: m.halt, deviceWatch: true}
 	go func() {
 		p.run()
 		close(m.done)
@@ -224,12 +285,12 @@ func (m *Mic) halt(err error) {
 	}
 	m.mu.Unlock()
 	m.haltOnce.Do(func() {
-		m.endedAt.Store(int64(time.Since(m.began)))
 		m.stopping.Store(true)
 		devStop(m.dev.id, m.proc) // returns once the IO thread has left micProc
 		destroyIOProcID(m.dev.id, m.proc)
-		mics.Delete(m.id)
-		close(m.raw)
+		unregisterMic(m)
+		m.overruns.Store(m.ring.overruns.Load())
+		m.ring.close()
 		switch {
 		case !m.held:
 		case err != nil && !m.stopReq.Load():
@@ -338,18 +399,11 @@ func (m *Mic) Err() error {
 	return m.e
 }
 
-// Lost is what the device left out. Valid once the stream has ended.
-func (m *Mic) Lost() Lost {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.lost
-}
-
-// StopTail is how long the opened device still streams after Stop.
-func (m *Mic) StopTail() time.Duration {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return effectiveTail(m.Tail, m.dev)
+// Lost returns how many Core Audio IO cycles were skipped during the take
+// (from jumps of AudioTimeStamp.mSampleTime in micProc) and their total
+// duration.
+func (m *Mic) Lost() (int, time.Duration) {
+	return m.jumps.lost()
 }
 
 // Note is what the user should know about a successful Start — the pinned
@@ -358,6 +412,16 @@ func (m *Mic) Note() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.note
+}
+
+// FirstBlock is when the Core Audio callback received its first block, or zero
+// before one has arrived.
+func (m *Mic) FirstBlock() time.Time {
+	d := m.firstBlock.Load()
+	if d == 0 {
+		return time.Time{}
+	}
+	return m.began.Add(time.Duration(d))
 }
 
 // Device is the name of the input Start opened; empty before.
@@ -385,21 +449,26 @@ func (m *Mic) Input() TakeInput {
 	}
 }
 
-// micProc runs on Core Audio's IO thread: it copies one mono block out and
-// never waits. AudioBufferList: uint32 mNumberBuffers, pad, then 16-byte
-// AudioBuffers {uint32 mNumberChannels, uint32 mDataByteSize, void *mData},
-// one per input stream.
+// micProc runs on Core Audio's IO thread: it copies one mono block into the
+// lock-free ring buffer without allocating or taking locks. AudioBufferList:
+// uint32 mNumberBuffers, pad, then 16-byte AudioBuffers {uint32 mNumberChannels,
+// uint32 mDataByteSize, void *mData}, one per input stream.
 func micProc(dev uint32, now, inData unsafe.Pointer, inTime, outData, outTime unsafe.Pointer, client uintptr) int32 {
-	v, ok := mics.Load(client)
-	if !ok {
-		return 0
-	}
-	m := v.(*Mic)
-	if m.stopping.Load() || inData == nil {
+	m := lookupMic(client)
+	if m == nil || m.stopping.Load() || inData == nil {
 		return 0
 	}
 	nb := int(*(*uint32)(inData))
-	bufs := make([]ioBuf, nb)
+	if nb <= 0 {
+		return 0
+	}
+	var stackBufs [8]ioBuf
+	var bufs []ioBuf
+	if nb <= len(stackBufs) {
+		bufs = stackBufs[:nb]
+	} else {
+		bufs = make([]ioBuf, nb)
+	}
 	for i := range bufs {
 		b := unsafe.Add(inData, 8+i*16)
 		ch := int(*(*uint32)(b))
@@ -410,17 +479,14 @@ func micProc(dev uint32, now, inData unsafe.Pointer, inTime, outData, outTime un
 		}
 		bufs[i] = ioBuf{ch, unsafe.Slice((*float32)(data), size/4)}
 	}
-	block := monoOf(bufs, m.Channel)
-	if len(block) == 0 {
+	frames := m.ring.writeMono(bufs, m.Channel)
+	if frames == 0 {
 		return 0
 	}
-	at := max(1, time.Since(m.began))
-	m.lastBlock.Store(int64(at))
-	select {
-	case m.raw <- micBlock{at, sampleTime(inTime), block}:
-	default:
-		m.overruns.Add(1)
-	}
+	m.jumps.observe(sampleTime(inTime), frames)
+	since := max(1, int64(time.Since(m.began)))
+	m.firstBlock.CompareAndSwap(0, since)
+	m.lastBlock.Store(since)
 	return 0
 }
 

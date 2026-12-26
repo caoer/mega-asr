@@ -945,7 +945,7 @@ func TestNoSignalLastsWhileSilent(t *testing.T) {
 	if r.del.got() != "telegram|text" || r.ui.noSignals() != 1 || strings.Contains(r.ui.String(), "flash:"+MsgNoSignal()) {
 		t.Fatalf("delivered %q, notice on %d times, ui %s", r.del.got(), r.ui.noSignals(), r.ui)
 	}
-	if on := line(base, "no_signal"); on.AfterS != 3 || !strings.Contains(logs.String(), "signal back at 4.50 s") {
+	if on := line(base, "no_signal"); on.AfterS != 2 || !strings.Contains(logs.String(), "signal back at 4.50 s") {
 		t.Fatalf("no_signal after_s %v; log:\n%s", on.AfterS, logs)
 	}
 	r = newRig(t, &fakeSource{blocks: [][]int16{tone(audio.Rate*3/2, 1000), tone(audio.Rate*3/2, 1000)}}, "text")
@@ -2110,5 +2110,39 @@ func TestUnconfirmedComposerBeforeEnterRemainsUncertain(t *testing.T) {
 	}
 	if id, err := r.c.HotkeyTake(r.c.now()); err != nil || id != "" {
 		t.Fatalf("automatic duplicate %q %v", id, err)
+	}
+}
+
+type lostSource struct {
+	*fakeSource
+	skips int
+	dur   time.Duration
+}
+
+func (s *lostSource) Lost() (int, time.Duration) { return s.skips, s.dur }
+
+func TestRecordWritesLostEventWithoutHolding(t *testing.T) {
+	r := newRig(t, &fakeSource{n: audio.Rate}, "hello world")
+	r.c.NewSource = func() audio.Source {
+		return &lostSource{fakeSource: &fakeSource{n: audio.Rate}, skips: 3, dur: 64 * time.Millisecond}
+	}
+	r.c.Toggle()
+	r.c.Enter()
+	r.wait(t)
+	evs, err := store.Read(filepath.Join(r.dir, "20200417-104200"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lostEvs []store.Event
+	for _, e := range evs {
+		if e.Ev == "lost" {
+			lostEvs = append(lostEvs, e)
+		}
+	}
+	if len(lostEvs) != 1 || lostEvs[0].N != 3 || lostEvs[0].DurS != 0.064 {
+		t.Fatalf("lost events = %+v, want 1 event {N:3 DurS:0.064}", lostEvs)
+	}
+	if st := store.State(evs); st.State != "sent" {
+		t.Fatalf("state = %+v, want sent (lost must not hold take)", st)
 	}
 }

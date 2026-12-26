@@ -35,9 +35,10 @@ const (
 // informational notice (Notice) for 6 s while idle. A flash replaces a flash
 // or notice; nothing cuts an alert short, so a failure stays readable. A
 // notice never covers a recording take and yields immediately when a new
-// recording starts, a flash arrives, or an alert arrives; a notice deferred
-// while a take records or an alert is up keeps the newest text and shows once
-// no take records and no alert is up. A flash that comes during an alert
+// recording starts, a flash arrives, or an alert arrives; one that comes while
+// its take is still on the label or an alert is up waits, the newest only, and
+// a recording that starts drops it: after that take it would read as said of
+// it. A flash that comes during an alert
 // waits for it, the newest such flash only; an alert that comes during one
 // waits its turn, unless the same text is on the label or waiting already.
 // The no-signal notice is the view's own label, not a message: it neither
@@ -68,6 +69,9 @@ func (u *overlayUI) Show(v session.View) {
 	if (v.Quality != nil || !v.Started.IsZero()) && u.kind == msgNotice {
 		u.clearMsgLocked()
 	}
+	if v.Quality != nil { // it would read as said of the take that records now
+		u.pendingNotice = ""
+	}
 	if v.Quality == nil && v.Started.IsZero() && u.kind == msgNone && u.pendingNotice != "" {
 		next := u.pendingNotice
 		u.pendingNotice = ""
@@ -94,7 +98,10 @@ func (u *overlayUI) Flash(msg string) {
 func (u *overlayUI) Notice(msg string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if u.kind == msgAlert || u.v.Quality != nil || !u.v.Started.IsZero() {
+	if u.v.Quality != nil {
+		return
+	}
+	if u.kind == msgAlert || !u.v.Started.IsZero() {
 		u.pendingNotice = msg
 		return
 	}

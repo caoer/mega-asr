@@ -27,9 +27,7 @@ const atLayout = "2006-01-02T15:04:05.000Z07:00"
 //	mic_live, no_signal
 //	              after_s
 //	backup_on     after_s, source (optional: the backup input's device name)
-//	lost          after_s, dur_s: the input left out that much there and the
-//	              WAV holds zeros in its place (a hole of 0.1 s or more); with
-//	              n, no after_s: n shorter ones, dur_s in all
+//	lost          n, dur_s: Core Audio skipped n cycles of the input, dur_s in all
 //	doubao_filter after_s (absent at 0), source: from there Doubao heard the
 //	              take through this noise filter (SteadyNoiseFilter.name), or,
 //	              at off, as recorded again (phone). The filter ran on the
@@ -46,12 +44,12 @@ const atLayout = "2006-01-02T15:04:05.000Z07:00"
 //	              via menu/ctl (absent: a key or the take's own end), dur_s,
 //	              tap_at (confirm tap time), tail_ms (ms from confirm tap to capture close)
 //	capture_error why: final capture failure discovered while Stop drained
+//	gap           after_s, dur_s: a stretch of the take recorded on neither microphone
 //	send_on       Enter during transcription
 //	text          engine, raw_chars, chars, failed_chunks, latency_ms, stream_err,
 //	              sha256, audio main/backup
 //	hold          why cancelled/deliver_failed/asr_failed/refine_failed/interrupted/
-//	              delivery_cut/empty/incomplete (pasted, its Enter not pressed:
-//	              err says what the recording lacks)
+//	              delivery_cut/empty/incomplete
 //	names         n (spans judged), names (from, to, person, p: each span
 //	              written as a listed name), latency_ms, err: the dictation
 //	              names gate fired; .txt keeps the text before it
@@ -103,11 +101,11 @@ type Event struct {
 	Trigger   string    `json:"trigger,omitempty"`
 	Automatic *bool     `json:"automatic,omitempty"`
 	TapAt     time.Time `json:"tap_at"`
-	Target  *Target   `json:"target,omitempty"`
-	Engine  string    `json:"engine,omitempty"`
-	Model   string    `json:"model,omitempty"`
-	Build   string    `json:"build,omitempty"`
-	Prev    *Prev     `json:"prev,omitempty"`
+	Target    *Target   `json:"target,omitempty"`
+	Engine    string    `json:"engine,omitempty"`
+	Model     string    `json:"model,omitempty"`
+	Build     string    `json:"build,omitempty"`
+	Prev      *Prev     `json:"prev,omitempty"`
 
 	AfterS float64 `json:"after_s,omitempty"`
 
@@ -276,17 +274,21 @@ type Caller struct {
 func (e Event) MarshalJSON() ([]byte, error) {
 	type fields Event
 	w := struct {
-		V        int    `json:"v"`
-		At       string `json:"at"`
-		Ev       string `json:"ev"`
-		TapAt    string `json:"tap_at,omitempty"`
-		OK       *bool  `json:"ok,omitempty"`
-		RawChars *int   `json:"raw_chars,omitempty"`
-		Chars    *int   `json:"chars,omitempty"`
+		V        int      `json:"v"`
+		At       string   `json:"at"`
+		Ev       string   `json:"ev"`
+		TapAt    string   `json:"tap_at,omitempty"`
+		AfterS   *float64 `json:"after_s,omitempty"`
+		OK       *bool    `json:"ok,omitempty"`
+		RawChars *int     `json:"raw_chars,omitempty"`
+		Chars    *int     `json:"chars,omitempty"`
 		*fields
 	}{V: e.V, At: e.At.Format(atLayout), Ev: e.Ev, fields: (*fields)(&e)}
 	if !e.TapAt.IsZero() {
 		w.TapAt = e.TapAt.Format(atLayout)
+	}
+	if e.Ev == "gap" || e.AfterS != 0 {
+		w.AfterS = &e.AfterS
 	}
 	if e.Ev == "deliver" {
 		w.OK = &e.OK

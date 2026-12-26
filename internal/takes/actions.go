@@ -554,8 +554,8 @@ func stoppedWithEnter(evs []store.Event) bool {
 }
 
 // wholeText reports whether a take's text is all it said, as its own
-// delivery judges before pressing Enter: no chunk failed (its last text
-// line) and the capture reported no error (no capture_error line). A take
+// delivery judges before pressing Enter: no chunk failed, no capture error,
+// no unrecorded gap, not stopped by itself, and not held incomplete. A take
 // whose backup track covered the error was whole to its delivery; the
 // record does not say so, and it is sent without Enter.
 func wholeText(evs []store.Event) bool {
@@ -564,8 +564,16 @@ func wholeText(evs []store.Event) bool {
 		switch e.Ev {
 		case "text":
 			whole = whole && e.FailedChunks == 0
-		case "capture_error":
+		case "capture_error", "gap":
 			whole = false
+		case "hold":
+			if e.Why == "incomplete" {
+				whole = false
+			}
+		case "stop":
+			if e.Kind == "stream_end" || e.Kind == "write_error" || e.Kind == "auto" {
+				whole = false
+			}
 		}
 	}
 	return whole

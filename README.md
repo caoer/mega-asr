@@ -411,7 +411,7 @@ megavoice --set asr.funasr.mode=exec transcribe take.wav   # one-run override
 | `capture.mic` | `"default"` | local: an input's UID (`megavoice mics`); `default` follows the system's input |
 | `capture.mic_name` | `""` | local: the pinned input's name, shown while it is not connected ("Podium Condenser not connected — using …"); the menu writes it with `capture.mic`; `""` shows the UID |
 | `capture.mic_channel` | `0` | local: `0` mixes every channel, `n` records channel `n` |
-| `capture.backup` | `"auto"` | local on a Mac: a second input recorded beside the main one; a stretch in which the main input delivers nothing — zero samples for 0.2 s (2 s on a Bluetooth input, whose noise gate sends them), or audio Core Audio skipped — while this one carries a voice is decoded from this one. A stretch neither input recorded leaves the take pasted with its Enter not pressed, and an alert says how much is missing and where. `auto`: a wired input other than the main one, a display's or camera's microphone before the built-in (not with the lid closed); an input's UID pins one; `""` or `off` records none. Never a Bluetooth or wireless input; the record's `backup_off` says why none was recorded |
+| `capture.backup` | `"auto"` | local on a Mac: a second input recorded beside the main one; a stretch of 2 s or more in which the main input is all zero samples while this one carries a voice is decoded from this one. `auto`: a wired input other than the main one, a display's or camera's microphone before the built-in (not with the lid closed); an input's UID pins one; `""` or `off` records none. Never a Bluetooth or wireless input; the record's `backup_off` says why none was recorded |
 | `capture.keep_backup` | `false` | local on a Mac: keep every take's backup track, `backup/<ts>.wav`, with `backup/<ts>.input.json` naming its input, whether or not the main input went silent, to compare the two inputs; the take is decoded and delivered as without it |
 | `capture.host` | `""` | ssh: destination with the device, e.g. `micbox` |
 | `capture.device` | `""` | ssh: ALSA PCM on that host, e.g. `hw:Array,0`, or a dsnoop PCM that shares the device |
@@ -571,7 +571,7 @@ The loop runs without megavoice and relies on five contracts with it. Each is a 
    RFC 3339 with milliseconds and offset. The evs: `start` (`trigger`, `automatic` — true on iPhone
    start-on-open, false on tap, absent on Mac and older builds, `tap_at`, `target {kind, pane,
    workspace, app, pid, bundle_id, title}`, `engine`, `model`, `build`, `prev {id, gap_s}`), `mic_live`,
-   `no_signal`, `backup_on` (`after_s`, optional `source`: the backup input's name), `backup_off` (`after_s`, `why`), `lost` (`after_s`, `dur_s`: what the input left out; with `n`, that many pieces under 0.1 s), `doubao_filter` (`after_s`,
+   `no_signal`, `backup_on` (`after_s`, optional `source`: the backup input's name), `backup_off` (`after_s`, `why`), `doubao_filter` (`after_s`,
    absent at 0, `source`: from there Doubao heard the phone's take through this noise filter, or as recorded
    again at `off`, the filter having run on the samples before it alone and been flushed there; the WAV is
    always as recorded; recognised from it, unfiltered, are a `text` whose `engine` is not `doubao`, every
@@ -579,9 +579,10 @@ The loop runs without megavoice and relies on five contracts with it. Each is a 
    `stream_err` or `failed_chunks`: then it is what the stream gave live, with `failed_chunks` at times
    followed by words the device recognised from the WAV), `input_changed` (`source`: the
    microphone the phone's take goes on with), `stop` (`kind`
-   tap/enter/cancel/auto/stream_end/write_error/shutdown, `why`, `via` menu/ctl, `dur_s`), `send_on`, `text`
+   tap/enter/cancel/auto/stream_end/write_error/shutdown, `why`, `via` menu/ctl, `dur_s`), `capture_error` (`why`),
+   `gap` (`after_s`, `dur_s`: a stretch recorded on neither microphone), `send_on`, `text`
    (`engine`, `raw_chars`, `chars`, `failed_chunks`, `latency_ms`, `stream_err`, `sha256`, `audio`), `hold`
-   (`why` cancelled/deliver_failed/asr_failed/interrupted/delivery_cut/empty), `deliver` (`n`, `via`
+   (`why` cancelled/deliver_failed/asr_failed/refine_failed/interrupted/delivery_cut/empty/incomplete), `deliver` (`n`, `via`
    auto/hotkey/page/cli, `caller`, `target`, `ok`, `err`, `chars`, `submit`, `source`, `text`), `received`
    (`n`, `received` whole/short/unknown, `why`), `recover`, `retranscribe` (`n`, `engine`, `model`, `raw`,
    `text`, `latency_ms`, `err`, `audio`, optional `source` `"live"` when kept from a cloud stream's live text rather than decoded from the WAV again), `seen`, `dismiss` and `undismiss` (the later of the two decides).

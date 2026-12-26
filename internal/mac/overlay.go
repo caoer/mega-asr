@@ -75,6 +75,7 @@ type Overlay struct {
 	devColor, devWarnColor                          uintptr
 	curMain, curSub, curDev, curLive                string
 	curWarm, curDevWarn, curBarsHide, curMainCenter bool
+	curMainLines, mainW                             float64 // the label's lines, and its text's width on one
 }
 
 // Wave is a recording or transcribing take as the overlay shows it; the zero
@@ -361,8 +362,10 @@ func warmPulse(t time.Time) float64 {
 // when f.hasWave is set.
 func (o *Overlay) render(f frame) {
 	if f.main != o.curMain {
+		send(o.text, "setWrapped:", false)
 		setText(o.text, f.main)
-		o.curMain = f.main
+		o.curMain, o.curMainLines = f.main, 0
+		o.mainW = objc.Send[CGSize](o.text, sel("preferredFrameSize")).W
 	}
 	if f.dev != o.curDev {
 		setText(o.dev, f.dev)
@@ -400,19 +403,24 @@ func (o *Overlay) render(f frame) {
 		o.curWarm = f.warm
 	}
 	hideBars, centerMain := overlayLayout(f.hasWave, f.warm, f.dev)
+	lines := 1.0
+	if centerMain && o.mainW > ovW-16 {
+		lines = 2 // a message alone has the room
+	}
 	if hideBars != o.curBarsHide {
 		for _, b := range o.bars {
 			send(b, "setHidden:", hideBars)
 		}
 		o.curBarsHide = hideBars
 	}
-	if centerMain != o.curMainCenter {
-		y := 4.0
+	if centerMain != o.curMainCenter || lines != o.curMainLines {
+		y, h := 4.0, labelH*lines
 		if centerMain {
-			y = (ovH - labelH) / 2
+			y = (ovH - h) / 2
 		}
-		send(o.text, "setFrame:", CGRect{8, y, ovW - 16, labelH})
-		o.curMainCenter = centerMain
+		send(o.text, "setWrapped:", lines > 1)
+		send(o.text, "setFrame:", CGRect{8, y, ovW - 16, h})
+		o.curMainCenter, o.curMainLines = centerMain, lines
 	}
 	if f.warm {
 		send(o.warm, "setOpacity:", float32(f.pulse))

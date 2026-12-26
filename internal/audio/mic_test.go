@@ -170,13 +170,13 @@ func TestCheckChannel(t *testing.T) {
 
 // pumpRun drives a micPump over raw and returns what it delivered and the
 // error it halted with.
-func pumpRun(t *testing.T, feed func(raw chan<- micBlock), first, stall time.Duration) ([]int16, error) {
+func pumpRun(t *testing.T, feed func(raw chan<- []float32), first, stall time.Duration) ([]int16, error) {
 	t.Helper()
-	raw := make(chan micBlock, 16)
+	raw := make(chan []float32, 16)
 	out := make(chan []int16, 64)
 	var halted error
 	halts := 0
-	p := micPump{name: boom.name, raw: raw, out: out, rate: Rate, rs: newResampler(Rate), first: first, stall: stall,
+	p := micPump{name: boom.name, raw: raw, out: out, rs: newResampler(Rate), first: first, stall: stall,
 		halt: func(err error) {
 			halts++
 			halted = err
@@ -205,13 +205,13 @@ func pumpRun(t *testing.T, feed func(raw chan<- micBlock), first, stall time.Dur
 func TestMicPumpStall(t *testing.T) {
 	want := "Boom Mic stopped delivering audio"
 	// No first block within its allowance.
-	if _, err := pumpRun(t, func(chan<- micBlock) {}, 30*time.Millisecond, time.Hour); err == nil || err.Error() != want {
+	if _, err := pumpRun(t, func(chan<- []float32) {}, 30*time.Millisecond, time.Hour); err == nil || err.Error() != want {
 		t.Fatalf("no first block: err %v, want %q", err, want)
 	}
 	// Blocks, then nothing for the stall window.
-	got, err := pumpRun(t, func(raw chan<- micBlock) {
+	got, err := pumpRun(t, func(raw chan<- []float32) {
 		for range 5 {
-			raw <- micBlock{sample: -1, s: make([]float32, 320)}
+			raw <- make([]float32, 320)
 		}
 	}, time.Hour, 50*time.Millisecond)
 	if err == nil || err.Error() != want {
@@ -227,12 +227,12 @@ func TestMicPumpDrainsOnClose(t *testing.T) {
 	for i := range block {
 		block[i] = 0.5
 	}
-	raw := make(chan micBlock, 16)
+	raw := make(chan []float32, 16)
 	out := make(chan []int16, 64)
-	p := micPump{name: "x", raw: raw, out: out, rate: Rate, rs: newResampler(Rate), first: time.Hour, stall: time.Hour,
+	p := micPump{name: "x", raw: raw, out: out, rs: newResampler(Rate), first: time.Hour, stall: time.Hour,
 		halt: func(error) { t.Error("halted on a clean close") }}
 	for range 10 {
-		raw <- micBlock{sample: -1, s: block}
+		raw <- block
 	}
 	close(raw)
 	p.run()
@@ -297,77 +297,105 @@ func TestEffectiveTailBluetoothFloor(t *testing.T) {
 	}
 }
 
-// pumpBlocks runs a micPump over bs, closed at ended, and returns what it
-// delivered and what it says was left out.
-func pumpBlocks(bs []micBlock, ended time.Duration) (got []int16, lost Lost) {
-	raw, out := make(chan micBlock, len(bs)), make(chan []int16, len(bs)*2+2)
-	for _, b := range bs {
-		raw <- b
+func TestSampleJumpTracker(t *testing.T) {
+	tr := sampleJumpTracker{rate: 48000}
+	// Normal consecutive 512-frame callbacks: no skips.
+	tr.observe(1000, 512)
+	tr.observe(1512, 512)
+	tr.observe(2024, 512)
+	if n, d := tr.lost(); n != 0 || d != 0 {
+		t.Fatalf("monotonic callbacks: got (%d, %v), want (0, 0)", n, d)
 	}
-	close(raw)
-	p := micPump{name: "x", rate: Rate, raw: raw, out: out, rs: newResampler(Rate), first: time.Hour, stall: time.Hour,
-		lost: lost.add, ended: func() time.Duration { return ended }}
-	p.run()
-	for s := range out {
-		got = append(got, s...)
+
+	// Skip 1 cycle (512 frames) then 2 cycles (1024 frames) -> 1536 frames @ 48 kHz = 32 ms.
+	tr.observe(3048, 512) // expected 2536 -> jump 512
+	tr.observe(4584, 512) // expected 3560 -> jump 1024
+	if n, d := tr.lost(); n != 2 || d != 32*time.Millisecond {
+		t.Fatalf("after two jumps: got (%d, %v), want (2, 32ms)", n, d)
 	}
-	return got, lost
+
+	// Clock reset (negative jump) and huge jump (> MicStall+1s) are ignored.
+	tr.observe(100, 512)
+	tr.observe(100+512+48000*10, 512)
+	if n, d := tr.lost(); n != 2 || d != 32*time.Millisecond {
+		t.Fatalf("after reset/huge jump: got (%d, %v), want (2, 32ms)", n, d)
+	}
+
+	// Invalid timestamp mid-stream resets continuity instead of causing a false jump.
+	tr.observe(-1, 512)
+	tr.observe(999999, 512)
+	if n, d := tr.lost(); n != 2 || d != 32*time.Millisecond {
+		t.Fatalf("after invalid timestamp: got (%d, %v), want (2, 32ms)", n, d)
+	}
 }
 
-// What a device leaves out stays in the stream as zeros, once, at the time it
-// was missed: cycles Core Audio skipped, by the device's sample count; a
-// pause the count does not show, by the clock; and the time since the last
-// block when the take is stopped inside a stall.
-func TestMicPumpKeepsWhatTheDeviceLeftOut(t *testing.T) {
-	const ms = time.Millisecond
-	loud := make([]float32, Block)
-	for i := range loud {
-		loud[i] = 0.5
-	}
-	// block n ends at its own time and count, both moved by a hole.
-	block := func(n int, late, count time.Duration) micBlock {
-		return micBlock{at: time.Duration(n+1)*BlockDuration + late, sample: float64(n*Block) + count.Seconds()*Rate, s: loud}
-	}
-	run := func(from, to int, late, count time.Duration) (bs []micBlock) {
-		for n := from; n < to; n++ {
-			bs = append(bs, block(n, late, count))
-		}
-		return bs
-	}
+func TestMicBufferFrames(t *testing.T) {
 	for _, c := range []struct {
-		name   string
-		blocks []micBlock
-		ended  time.Duration
-		spans  int
-		skips  int
-		zeros  time.Duration
+		name               string
+		rate               float64
+		cur, minF, maxF    uint32
+		want               uint32
 	}{
-		{"nothing missing", run(0, 50, 0, 0), 1005 * ms, 0, 0, 0},
-		{"a skipped cycle", slices.Concat(run(0, 25, 0, 0), run(25, 50, 20*ms, 20*ms)), 1025 * ms, 0, 1, 20 * ms},
-		{"half a second skipped", slices.Concat(run(0, 25, 0, 0), run(25, 50, 500*ms, 500*ms)), 1505 * ms, 1, 0, 500 * ms},
-		{"a pause the count does not show", slices.Concat(run(0, 25, 0, 0), run(25, 50, 500*ms, 0)), 1505 * ms, 1, 0, 500 * ms},
-		{"a callback that ran late, then the jump", slices.Concat(run(0, 25, 0, 0), run(25, 26, 300*ms, 0), run(26, 50, 300*ms, 300*ms)), 1305 * ms, 1, 0, 300 * ms},
-		{"stopped 1.5 s into a stall", run(0, 50, 0, 0), 2500 * ms, 1, 0, 1500 * ms},
+		{"48k standard", 48000, 512, 15, 4096, 2048},
+		{"44.1k standard", 44100, 512, 15, 4096, 2048},
+		{"96k high rate", 96000, 512, 15, 4096, 4096},
+		{"16k bluetooth", 16000, 256, 16, 1024, 1024},
+		{"16k bluetooth capped at 512", 16000, 256, 16, 512, 512},
+		{"never shrink below cur", 48000, 4096, 15, 4096, 4096},
+		{"clamped to device max", 48000, 512, 15, 1024, 1024},
+		{"no range reported", 48000, 512, 0, 0, 2048},
 	} {
-		t.Run(c.name, func(t *testing.T) {
-			got, lost := pumpBlocks(c.blocks, c.ended)
-			zeros := 0
-			for _, v := range got {
-				if v == 0 {
-					zeros++
-				}
-			}
-			near := func(a, b time.Duration) bool { return max(a-b, b-a) <= 8*ms }
-			all := lost.Short
-			for _, s := range lost.Spans {
-				all += time.Duration(s.To-s.From) * time.Second / Rate
-			}
-			if len(lost.Spans) != c.spans || lost.Skips != c.skips || !near(all, c.zeros) || !near(time.Duration(zeros)*time.Second/Rate, c.zeros) {
-				t.Fatalf("left out %+v, %d zeros; want %d spans, %d skips, %v", lost, zeros, c.spans, c.skips, c.zeros)
-			}
-			if want := time.Duration(len(c.blocks))*BlockDuration + c.zeros; !near(time.Duration(len(got))*time.Second/Rate, want) {
-				t.Fatalf("%d samples, want %v", len(got), want)
-			}
-		})
+		if got := micBufferFrames(c.rate, c.cur, c.minF, c.maxF); got != c.want {
+			t.Errorf("%s: got %d, want %d", c.name, got, c.want)
+		}
+	}
+}
+
+func TestMicRingMonoWrapAndZeroAllocs(t *testing.T) {
+	// Matches monoOf bit-for-bit across all channel selections and multi-buffer layouts.
+	bufs := []ioBuf{
+		{ch: 2, s: []float32{0.1, 0.3, 0.2, 0.4}},
+		{ch: 1, s: []float32{0.6, 0.9}},
+	}
+	for ch := 0; ch <= 3; ch++ {
+		r := newMicRing(8)
+		if n := r.writeMono(bufs, ch); n != 2 {
+			t.Fatalf("ch %d: frames=%d, want 2", ch, n)
+		}
+		got := r.drain()
+		want := monoOf(bufs, ch)
+		if !slices.Equal(got, want) {
+			t.Fatalf("ch %d: ring=%v, monoOf=%v", ch, got, want)
+		}
+	}
+
+	// Wrap-around and overrun accounting.
+	r := newMicRing(8)
+	b6 := []ioBuf{{ch: 1, s: []float32{1, 2, 3, 4, 5, 6}}}
+	r.writeMono(b6, 0)
+	if got := r.drain(); !slices.Equal(got, []float32{1, 2, 3, 4, 5, 6}) {
+		t.Fatalf("first drain: %v", got)
+	}
+	// Write 5 samples across the wrap boundary (indices 6,7,0,1,2).
+	b5 := []ioBuf{{ch: 1, s: []float32{7, 8, 9, 10, 11}}}
+	r.writeMono(b5, 0)
+	// Overflow attempt (5+4 > 8) records overrun and preserves unread samples.
+	r.writeMono([]ioBuf{{ch: 1, s: []float32{99, 99, 99, 99}}}, 0)
+	if r.overruns.Load() != 1 {
+		t.Fatalf("overruns=%d, want 1", r.overruns.Load())
+	}
+	if got := r.drain(); !slices.Equal(got, []float32{7, 8, 9, 10, 11}) {
+		t.Fatalf("wrapped drain: %v", got)
+	}
+
+	// Zero heap allocations in writeMono on the audio thread.
+	big := newMicRing(1 << 14)
+	stereo := []ioBuf{{ch: 2, s: make([]float32, 4096)}}
+	allocs := testing.AllocsPerRun(100, func() {
+		big.writeMono(stereo, 0)
+		big.read.Store(big.write.Load())
+	})
+	if allocs != 0 {
+		t.Fatalf("writeMono allocated %.1f allocs/run, want 0", allocs)
 	}
 }

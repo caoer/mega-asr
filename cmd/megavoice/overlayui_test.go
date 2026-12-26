@@ -242,9 +242,9 @@ func TestOverlayShowsRecordingFallbackAndBackupDevice(t *testing.T) {
 }
 
 // A backup notice never covers a recording take's label, yields immediately to
-// a new recording, a flash (such as a failed mic open), or a failure alert,
-// and when deferred while a take records or an alert is up keeps the newest
-// notice and shows it once idle with no alert up.
+// a new recording, a flash (such as a failed mic open), or a failure alert.
+// One that comes while a take is on its way or an alert is up shows once idle;
+// one from before a recording never shows after it.
 func TestOverlayNoticeYieldsToRecordingAndAlert(t *testing.T) {
 	u, ov, clk := newTestUI()
 	wave := func() []audio.Quality { return nil }
@@ -261,8 +261,8 @@ func TestOverlayNoticeYieldsToRecordingAndAlert(t *testing.T) {
 		t.Fatalf("new recording covered by notice: label=%q", ov.label)
 	}
 
-	// Notices arriving while another take records or transcribes/refines do not
-	// overwrite its label; the newest is kept and shown once completely idle.
+	// A notice that comes while another take records is about the one before:
+	// it is not shown, then or later.
 	u.Notice(backupMsg)
 	u.Notice(backupMsg2)
 	if ov.label == backupMsg || ov.label == backupMsg2 || !strings.Contains(ov.label, "录音中") {
@@ -272,7 +272,20 @@ func TestOverlayNoticeYieldsToRecordingAndAlert(t *testing.T) {
 	if ov.label == backupMsg2 || !strings.Contains(ov.label, "转译中") {
 		t.Fatalf("deferred notice covered refining label: %q", ov.label)
 	}
-	// A notice arriving directly while a take is refining is also deferred.
+	u.Show(session.View{})
+	if ov.label != "" {
+		t.Fatalf("a notice from before the recording shows after it: %q", ov.label)
+	}
+	// A notice waiting for a take on its way is dropped when a recording starts.
+	u.Show(session.View{Started: time.Now()})
+	u.Notice(backupMsg)
+	u.Show(session.View{Quality: wave})
+	u.Show(session.View{})
+	if ov.label != "" {
+		t.Fatalf("a waiting notice outlived the next recording: %q", ov.label)
+	}
+	u.Show(session.View{Started: time.Now(), Refining: true, EscCancels: true, Send: true, Device: "Podium Condenser"})
+	// A notice arriving while its take is refining waits for it.
 	u.Notice(backupMsg)
 	if ov.label == backupMsg || !strings.Contains(ov.label, "转译中") {
 		t.Fatalf("notice covered refining take: %q", ov.label)

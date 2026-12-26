@@ -2428,7 +2428,13 @@
     var tg = t.target;
     if (!tg || tg.kind !== "telegram") return { label: target(tg).full, code: "" };
     var stop = t.events.filter(function (e) { return e.ev === "stop"; })[0];
-    var whole = !t.events.some(function (e) { return (e.ev === "text" && e.failed_chunks) || e.ev === "capture_error"; });
+    var whole = !t.events.some(function (e) {
+      return (e.ev === "text" && e.failed_chunks) ||
+        e.ev === "capture_error" ||
+        e.ev === "gap" ||
+        (e.ev === "hold" && e.why === "incomplete") ||
+        (e.ev === "stop" && (e.kind === "stream_end" || e.kind === "write_error" || e.kind === "auto"));
+    });
     if (stop && stop.kind === "enter" && whole) return { label: "Telegram " + target(tg).full, code: "telegram" };
     return { label: tr("录音开始时 Mac 上的光标处", "the Mac's cursor as the take started"), code: "cursor" };
   }
@@ -2616,8 +2622,8 @@
     { tap: "Stopped with right Option", enter: "Stopped with Enter, to send", cancel: "Cancelled with Esc", auto: "Stopped automatically", stream_end: "Input ended", write_error: "Stopped: a file write failed", shutdown: "Cut off by a restart" },
   );
   var HOLD = tr(
-    { cancelled: "已取消，文字已存下", empty: "没有听到话", deliver_failed: "未送达 · 送达失败", asr_failed: "未送达 · 识别失败", refine_failed: "未送达 · 转译未成", interrupted: "未送达 · 被打断", delivery_cut: "可能已粘贴 · 被打断", incomplete: "已粘贴未发送 · 录音不完整" },
-    { cancelled: "Cancelled, text kept", empty: "No speech heard", deliver_failed: "Not delivered · delivery failed", asr_failed: "Not delivered · transcription failed", refine_failed: "Not delivered · model step failed", interrupted: "Not delivered · interrupted", delivery_cut: "May have pasted · interrupted", incomplete: "Pasted, not sent · recording incomplete" },
+    { cancelled: "已取消，文字已存下", empty: "没有听到话", deliver_failed: "未送达 · 送达失败", asr_failed: "未送达 · 识别失败", refine_failed: "未送达 · 转译未成", interrupted: "未送达 · 被打断", delivery_cut: "可能已粘贴 · 被打断", incomplete: "录音不完整 · 已粘贴未发送" },
+    { cancelled: "Cancelled, text kept", empty: "No speech heard", deliver_failed: "Not delivered · delivery failed", asr_failed: "Not delivered · transcription failed", refine_failed: "Not delivered · model step failed", interrupted: "Not delivered · interrupted", delivery_cut: "May have pasted · interrupted", incomplete: "Recording incomplete · pasted, not sent" },
   );
   var VIA = tr({ hotkey: "快捷键重贴 · ", page: "从历史页重发 · ", cli: "命令重发 · " }, { hotkey: "Re-pasted by hotkey · ", page: "Resent from Recordings · ", cli: "Resent by command · " });
   function evWords(e) {
@@ -2631,9 +2637,12 @@
         return tr("没信号", "No signal");
       case "backup_on":
         return tr("打开备用输入", "Backup input on") + (e.source ? " · " + e.source : "");
+      case "gap":
+        if (!e.after_s) return tr("录音开头缺 " + (e.dur_s || 0).toFixed(1) + " 秒", "First " + (e.dur_s || 0).toFixed(1) + "s not recorded");
+        return tr("录音缺 " + (e.dur_s || 0).toFixed(1) + " 秒（" + dur(Math.floor(e.after_s)) + " 处）", (e.dur_s || 0).toFixed(1) + "s not recorded (at " + dur(Math.floor(e.after_s)) + ")");
       case "lost": {
         var sec = (e.dur_s || 0).toFixed(2);
-        return e.n ? tr("麦克风漏送 " + e.n + " 小段，共 " + sec + " 秒", "Mic left out " + e.n + " short pieces, " + sec + " s in all") : tr("麦克风漏送 " + sec + " 秒（第 " + (e.after_s || 0).toFixed(1) + " 秒处）", "Mic left out " + sec + " s at " + (e.after_s || 0).toFixed(1) + " s");
+        return tr("麦克风漏送 " + (e.n || 0) + " 小段，共 " + sec + " 秒", "Mic left out " + (e.n || 0) + " pieces, " + sec + " s in all");
       }
       case "stop":
         return STOP[e.kind] || tr("结束", "Stopped");
@@ -2642,7 +2651,7 @@
       case "text":
         return tr("识别完成 · ", "Transcribed · ") + (e.engine || "") + " · " + tr((e.chars || 0) + " 字", charsN(e.chars || 0)) + (e.latency_ms ? " · " + (e.latency_ms / 1000).toFixed(1) + tr(" 秒", " s") : "") + (e.failed_chunks ? " · " + e.failed_chunks + tr(" 段失败", e.failed_chunks === 1 ? " chunk failed" : " chunks failed") : "") + (e.audio === "backup" ? tr(" · 用备用输入", " · from the backup input") : "");
       case "hold":
-        return (HOLD[e.why] || tr("未送达", "Not delivered")) + (e.why === "incomplete" && e.err ? " · " + e.err : "");
+        return HOLD[e.why] || tr("未送达", "Not delivered");
       case "deliver":
         if (!e.ok) return [(VIA[e.via] || "") + tr("送达失败 → ", "Delivery failed → ") + tg + tr("：", ": "), reason(e.err)];
         return [(VIA[e.via] || "") + (e.submit === "ok" ? tr("已发送 → ", "Sent → ") : tr("已粘贴 → ", "Pasted → ")) + tg + (e.received === "whole" ? tr(" · 完整", " · complete") : e.received === "short" ? tr(" · 不完整", " · incomplete") : ""), e.submit === "err" ? [tr(" · 没有按 Enter：", " · Enter not pressed: "), reason(e.err)] : null];
